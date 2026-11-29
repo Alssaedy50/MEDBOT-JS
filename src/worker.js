@@ -190,6 +190,7 @@ function telegramBot(token) {
     sendAudio: (chatId, audio, options = {}) => call('sendAudio', { chat_id: chatId, audio, ...options }),
     getChat: (chatId) => call('getChat', { chat_id: chatId }),
     getMe: () => call('getMe', {}),
+    setMyCommands: (commands, scope) => call('setMyCommands', { commands, ...(scope ? { scope } : {}) }),
     getChatMember: (chatId, userId) => call('getChatMember', { chat_id: chatId, user_id: userId }),
     pinChatMessage: (chatId, messageId, options = {}) =>
       call('pinChatMessage', { chat_id: chatId, message_id: messageId, disable_notification: true, ...options }),
@@ -269,6 +270,54 @@ async function isWorkerAdminOrOwner(db, userId, env = {}) {
     [uid, 'owner', 'admin', 'reviewer'],
   ).catch(() => null);
   return Boolean(row);
+}
+
+const PUBLIC_BOT_COMMANDS = [
+  { command: 'start', description: 'القائمة الرئيسية' },
+  { command: 'help', description: 'المساعدة ومعلومات المنصة' },
+  { command: 'search', description: 'البحث في الموارد الأكاديمية' },
+  { command: 'ask', description: 'المساعد الأكاديمي الذكي' },
+  { command: 'contribute', description: 'إرسال مساهمة أكاديمية' },
+  { command: 'quota', description: 'حسابي واستهلاك المساعد' },
+  { command: 'cancel', description: 'إلغاء العملية الحالية' },
+];
+
+const ADMIN_BOT_COMMANDS = [
+  ...PUBLIC_BOT_COMMANDS,
+  { command: 'admin', description: 'لوحة الإدارة' },
+];
+
+const OWNER_BOT_COMMANDS = [
+  ...ADMIN_BOT_COMMANDS,
+  { command: 'content_ai', description: 'إدارة المحتوى بالذكاء الاصطناعي' },
+  { command: 'approvals', description: 'طلبات موافقة المحتوى' },
+];
+
+/**
+ * Keep Telegram's bottom command menu aligned with the caller's actual role.
+ * Public commands are the default; admin/owner commands are exposed only in
+ * that authorized user's private chat scope.
+ */
+async function syncTelegramCommandMenu(bot, db, user, chat, env = {}) {
+  if (!bot?.setMyCommands || chat?.type !== 'private' || !user?.id) return;
+  const ownerId = Number(env?.PLATFORM_OWNER_ID || env?.ADMIN_ID || 0);
+  const isOwner = await isStrictPlatformOwner(db, user.id, env).catch(() => false);
+  const isAdmin = isOwner || await isWorkerAdminOrOwner(db, user.id, env).catch(() => false);
+
+  await bot.setMyCommands(PUBLIC_BOT_COMMANDS, { type: 'default' }).catch(() => null);
+  if (isOwner) {
+    await bot.setMyCommands(OWNER_BOT_COMMANDS, { type: 'chat', chat_id: Number(chat.id || user.id) }).catch(() => null);
+  } else if (isAdmin) {
+    await bot.setMyCommands(ADMIN_BOT_COMMANDS, { type: 'chat', chat_id: Number(chat.id || user.id) }).catch(() => null);
+  } else {
+    // Remove any previously cached privileged menu for this user.
+    await bot.setMyCommands(PUBLIC_BOT_COMMANDS, { type: 'chat', chat_id: Number(chat.id || user.id) }).catch(() => null);
+  }
+
+  // Keep owner scope explicit even when a regular user starts the bot first.
+  if (ownerId > 0 && ownerId !== Number(user.id)) {
+    await bot.setMyCommands(OWNER_BOT_COMMANDS, { type: 'chat', chat_id: ownerId }).catch(() => null);
+  }
 }
 
 async function sendMediaByType(bot, chatId, fileType, fileId, options = {}) {
@@ -377,6 +426,7 @@ async function dispatchTelegramUpdate(update, { env }) {
       }
 
       if (command === 'start') {
+        await syncTelegramCommandMenu(bot, ctx.db, ctx.from, ctx.message?.chat, env);
         const menu = await buildWorkerHome(ctx.db, ctx.from, env);
         return ctx.reply(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
