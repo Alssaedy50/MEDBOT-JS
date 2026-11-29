@@ -719,13 +719,18 @@ export async function ingestTelegramAcademicMessage({
   if (!descriptor) {
     return { ok: false, status: 'ignored', reason: 'no_extractable_resource' };
   }
+  const sourceDescription = [descriptor.caption, descriptor.text]
+    .filter(Boolean)
+    .filter((value, index, values) => values.indexOf(value) === index)
+    .join('\n')
+    .trim();
 
   // 4. Resolve batch ID & sequence ordering
   const batchContext = await resolveOrUpdateBatchContext(db, {
     chatId: chat.id,
     collegeId,
     mediaGroupId: descriptor.mediaGroupId,
-    caption: descriptor.caption,
+    caption: sourceDescription,
     isContextOnlyText: false,
   });
 
@@ -764,7 +769,7 @@ export async function ingestTelegramAcademicMessage({
         descriptor.detectedType,
         descriptor.mimeType,
         descriptor.fileSize,
-        descriptor.caption || null,
+        sourceDescription || null,
         dup.existingTitle || descriptor.originalFilename,
         dup.reason,
         dup.duplicateOfContentId,
@@ -819,7 +824,7 @@ export async function ingestTelegramAcademicMessage({
       descriptor.detectedType,
       descriptor.mimeType,
       descriptor.fileSize,
-      descriptor.caption || null,
+      sourceDescription || null,
     ],
   );
   const jobId = Number(jobInsert?.lastInsertRowid ?? jobInsert?.meta?.last_row_id ?? 0);
@@ -985,7 +990,7 @@ export async function ingestTelegramAcademicMessage({
         batchId: batchContext.batch_id,
         originalFilename: descriptor.originalFilename,
         detectedType: descriptor.detectedType,
-        caption: descriptor.caption,
+        caption: sourceDescription,
       },
       proposal: {
         id: proposalId,
@@ -1136,12 +1141,17 @@ export async function ingestTelegramBatch({
       results[i] = { ok: false, status: 'ignored', reason: 'no_extractable_resource' };
       continue;
     }
+    const sourceDescription = [descriptor.caption, descriptor.text]
+      .filter(Boolean)
+      .filter((value, index, values) => values.indexOf(value) === index)
+      .join('\n')
+      .trim();
 
     const batchContext = await resolveOrUpdateBatchContext(db, {
       chatId: chat.id,
       collegeId,
       mediaGroupId: descriptor.mediaGroupId,
-      caption: descriptor.caption,
+      caption: sourceDescription,
       isContextOnlyText: false,
     });
     activeChatContext = batchContext;
@@ -1180,7 +1190,7 @@ export async function ingestTelegramBatch({
           descriptor.detectedType,
           descriptor.mimeType,
           descriptor.fileSize,
-          descriptor.caption || null,
+          sourceDescription || null,
           dup.existingTitle || descriptor.originalFilename,
           dup.reason,
           dup.duplicateOfContentId,
@@ -1205,6 +1215,7 @@ export async function ingestTelegramBatch({
       chat,
       from,
       descriptor,
+      sourceDescription,
       batchContext,
       contentHash,
     });
@@ -1228,7 +1239,7 @@ export async function ingestTelegramBatch({
   for (let k = 0; k < candidates.length; k++) {
     const item = candidates[k];
     const classification = classifications[k];
-    const { index, message, chat, from, descriptor, batchContext, contentHash } = item;
+    const { index, message, chat, from, descriptor, sourceDescription, batchContext, contentHash } = item;
 
     const jobInsert = await run(
       db,
@@ -1255,7 +1266,7 @@ export async function ingestTelegramBatch({
         descriptor.detectedType,
         descriptor.mimeType,
         descriptor.fileSize,
-        descriptor.caption || null,
+        sourceDescription || null,
         JSON.stringify(classification.extractedMetadata || {}),
         classification.cleanTitle,
         classification.confidence,
@@ -1368,7 +1379,7 @@ export async function ingestTelegramBatch({
             batchId: batchContext.batch_id,
             originalFilename: descriptor.originalFilename,
             detectedType: descriptor.detectedType,
-            caption: descriptor.caption,
+            caption: sourceDescription,
           },
           proposal: {
             id: proposalId,
