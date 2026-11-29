@@ -367,6 +367,16 @@ async function saveProposalEdit(db, jobId, field, value) {
       const parentAlreadyHasSubject = ancestors.some((ancestor) => String(ancestor?.[1] || '').toLowerCase() === 'subject');
       if (!parentAlreadyHasSubject) segments.unshift({ name: cleanValue, nodeType: 'subject' });
     }
+    if (meta.teachingMode && !segments.some((segment) => ['theory', 'practical'].includes(String(segment.nodeType || '').toLowerCase()))) {
+      segments.push({ name: meta.teachingMode === 'practical' ? 'العملي' : 'النظري', nodeType: meta.teachingMode });
+    }
+    if (meta.instructorName && !segments.some((segment) => String(segment.nodeType || '').toLowerCase() === 'doctor')) {
+      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
+      segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name: normalizeInstructorName(meta.instructorName) || meta.instructorName, nodeType: 'doctor' });
+    }
+    if (meta.section && !segments.some((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()))) {
+      segments.push({ name: meta.section, nodeType: String(meta.sectionNodeType || detectedType || 'document') });
+    }
   } else if (field === 'instructor') {
     const normalized = normalizeInstructorName(cleanValue);
     if (!normalized) return { ok: false, message: 'لم أستطع قراءة اسم الدكتور. أرسل الاسم فقط، مثال: عارف عبد المغني.' };
