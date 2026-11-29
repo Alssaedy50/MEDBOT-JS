@@ -691,8 +691,16 @@ export async function ingestTelegramAcademicMessage({
       action: 'security.unauthorized_input_source_ignored',
       targetType: 'chat',
       targetId: chat?.id ?? null,
-      details: { chatTitle: chat?.title || null, chatType: chat?.type || null },
+      details: { chatTitle: chat?.title || null, chatType: chat?.type || null, messageId: message.message_id ?? null, updateId },
     });
+    const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+    if (ownerId && bot?.sendMessage) {
+      await bot.sendMessage(
+        ownerId,
+        `🔒 <b>وصلت رسالة من مصدر غير مسجل، ولم تتم معالجتها.</b>\\nالمصدر: <b>${esc(chat?.title || chat?.username || chat?.id || 'غير معروف')}</b>\\nرقم الرسالة: <code>${esc(message.message_id ?? 'غير متاح')}</code>\\nاربط القناة/المجموعة من إعدادات مصادر الإدخال ثم أعد إرسال الملف.`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
     return { ok: false, status: 'unauthorized_source', reason: 'unauthorized_channel_or_user' };
   }
 
