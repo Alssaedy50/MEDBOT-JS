@@ -386,7 +386,7 @@ function findLabeledSubject(text, labelPattern) {
     .split(/\s+(?=(?:رقم\s*المحاضرة|رقم\s*المحاضره|نوع\s*المحتوى|نوع\s*الداتا|اسم\s*المادة|اسم\s*الماده|المادة\s*الدراسية|الماده\s*الدراسيه|المسار|path)\s*[:：-])/i)[0]
     .trim();
   const candidates = labelPattern.includes('المسار') || labelPattern === 'المسار|path'
-    ? value.split(/[\/|›>]+/).map((part) => part.replace(/^#+/, '').trim())
+    ? value.split(/[/|›>]+/).map((part) => part.replace(/^#+/, '').trim())
     : [value.replace(/^#+/, '').trim()];
   const entries = BILINGUAL_ACADEMIC_LEXICON.subjects;
   for (const candidate of candidates) {
