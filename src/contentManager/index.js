@@ -435,6 +435,9 @@ export async function handleContentManagerOwnerMessage(ctx, bot, env = {}) {
   if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) return null;
 
   const answer = String(ctx.text || '').trim();
+  if (answer.startsWith('/') && !/^\/cancel$/i.test(answer)) {
+    return ctx.reply('أنت في وضع تعديل بيانات الملف. أرسل الاسم المطلوب أو اكتب /cancel للإلغاء.', { parse_mode: 'HTML' });
+  }
   if (/^\/cancel$/i.test(answer) || /^(?:إلغاء|الغاء|cancel)$/i.test(answer)) {
     ctx.userData.cm_proposal_edit = null;
     return ctx.reply('تم إلغاء تعديل بيانات هذا الطلب. لم يتم إدراج الملف أو إنشاء أي قسم.', {
