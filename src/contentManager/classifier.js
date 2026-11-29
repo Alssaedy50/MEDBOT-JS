@@ -382,13 +382,12 @@ function findLabeledSubject(text, labelPattern) {
   const match = source.match(new RegExp(`(?:${labelPattern})\\s*[:：-]\\s*([^\\n\\r]+)`, 'i'));
   if (!match?.[1]) return null;
 
-  // A compact metadata line may contain several labelled fields on one line.
-  // Stop at the next field label rather than treating the remainder as a value.
+  // Stop at the next labelled field in compact metadata lines.
   const value = match[1]
-    .split(/\\s+(?=(?:رقم\\s*المحاضرة|رقم\\s*المحاضره|نوع\\s*المحتوى|نوع\\s*الداتا|اسم\\s*المادة|اسم\\s*الماده|المادة\\s*الدراسية|الماده\\s*الدراسيه|المسار|path)\\s*[:：-])/i)[0]
+    .split(/\s+(?=(?:رقم\s*المحاضرة|رقم\s*المحاضره|نوع\s*المحتوى|نوع\s*الداتا|اسم\s*المادة|اسم\s*الماده|المادة\s*الدراسية|الماده\s*الدراسيه|المسار|path)\s*[:：-])/i)[0]
     .trim();
   const candidates = labelPattern.includes('المسار') || labelPattern === 'المسار|path'
-    ? value.split(/[\\/|›>]+/).map((part) => part.replace(/^#+/, '').trim())
+    ? value.split(/[\/|›>]+/).map((part) => part.replace(/^#+/, '').trim())
     : [value.replace(/^#+/, '').trim()];
 
   const entries = BILINGUAL_ACADEMIC_LEXICON.subjects;
@@ -396,9 +395,7 @@ function findLabeledSubject(text, labelPattern) {
     const normalized = normalizeAcademicToken(candidate);
     if (!normalized) continue;
     const entry = entries.find((item) =>
-      [item.canonical, ...item.terms].some((term) =>
-        normalizeAcademicToken(term) === normalized
-      )
+      [item.canonical, ...item.terms].some((term) => normalizeAcademicToken(term) === normalized)
     );
     if (entry) return { canonical: entry.canonical, value: candidate };
   }
