@@ -495,7 +495,7 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
   }
 
   if (data.startsWith('cm_app_set_type:')) {
-    const [, , jobIdRaw, type] = data.split(':');
+    const [, jobIdRaw, type] = data.split(':');
     const jobId = Number(jobIdRaw);
     const typeNames = { video: 'فيديوهات', audio: 'تسجيلات صوتية', pdf: 'محاضرات', word: 'محاضرات', powerpoint: 'محاضرات', spreadsheet: 'ملفات وجداول', photo: 'صور وفلاشات', doc: 'ملفات' };
     const row = await loadProposalEditDraft(db, jobId);
