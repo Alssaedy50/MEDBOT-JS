@@ -1020,8 +1020,39 @@ export async function classifyAcademicResource({
     (aiResult?.cleanTitle && String(aiResult.cleanTitle).trim().slice(0, 140)) ||
     buildCleanAcademicTitle(descriptor, mergedFacets);
 
-  // Verify the matched folder truly exists in the authoritative hierarchy
-  const matchedNode = resolvedFolderId ? tree.byId.get(Number(resolvedFolderId)) : null;
+  // Verify the matched folder truly exists in the authoritative hierarchy.
+  // A media item must not silently fall into a semantically incompatible leaf
+  // (for example, a video recording inside a "books" folder) merely because
+  // its parent path contains the correct subject/teacher names.
+  let matchedNode = resolvedFolderId ? tree.byId.get(Number(resolvedFolderId)) : null;
+  const leafName = String(matchedNode?.chain?.[matchedNode.chain.length - 1]?.name || matchedNode?.name || '');
+  const leafType = String(matchedNode?.nodeType || '').toLowerCase();
+  const normalizedLeaf = normalizeAcademicToken(leafName);
+  const videoResource = descriptor.detectedType === 'video';
+  const audioResource = descriptor.detectedType === 'audio';
+  const photoResource = descriptor.detectedType === 'photo';
+  const isBookOrReferenceFolder =
+    /\\b(book|books|textbook|reference|references)\\b|كتاب|كتب|مراجع|مرجع/.test(normalizedLeaf) ||
+    ['book', 'books', 'reference', 'references'].includes(leafType);
+  const isVideoOnlyFolder =
+    /\\b(video|videos|recording|recordings)\\b|فيديو|فيديوهات|تسجيلات مرئية/.test(normalizedLeaf) ||
+    ['video', 'videos'].includes(leafType);
+  const isAudioOnlyFolder =
+    /\\b(audio|recordings|podcast)\\b|صوت|صوتيات|تسجيلات صوتية/.test(normalizedLeaf) ||
+    ['audio', 'recordings'].includes(leafType);
+
+  const incompatibleMediaDestination =
+    (videoResource && (isBookOrReferenceFolder || isAudioOnlyFolder)) ||
+    (audioResource && (isBookOrReferenceFolder || isVideoOnlyFolder)) ||
+    (photoResource && (isBookOrReferenceFolder || isAudioOnlyFolder || isVideoOnlyFolder));
+
+  if (incompatibleMediaDestination) {
+    matchedNode = null;
+    resolvedFolderId = null;
+    resolvedConfidence = 0;
+    classificationSource = 'media_destination_safety_review';
+  }
+
   if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD) {
     return {
       status: 'matched',
