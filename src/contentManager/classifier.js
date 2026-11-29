@@ -126,7 +126,7 @@ export function extractTelegramResourceDescriptor(message) {
       mimeType: mime || null,
       fileSize: Number(doc.file_size || 0) || null,
       caption,
-      text: '',
+      text,
       forwardChatTitle,
       mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
     };
@@ -143,7 +143,7 @@ export function extractTelegramResourceDescriptor(message) {
       mimeType: 'image/jpeg',
       fileSize: Number(best.file_size || 0) || null,
       caption,
-      text: '',
+      text,
       forwardChatTitle,
       mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
     };
@@ -161,7 +161,7 @@ export function extractTelegramResourceDescriptor(message) {
       mimeType: String(vid.mime_type || 'video/mp4').toLowerCase(),
       fileSize: Number(vid.file_size || 0) || null,
       caption,
-      text: '',
+      text,
       forwardChatTitle,
       mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
     };
@@ -184,7 +184,7 @@ export function extractTelegramResourceDescriptor(message) {
       mimeType: String(aud.mime_type || 'audio/mpeg').toLowerCase(),
       fileSize: Number(aud.file_size || 0) || null,
       caption,
-      text: '',
+      text,
       forwardChatTitle,
       mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
     };
@@ -313,7 +313,7 @@ export function buildCleanAcademicTitle(descriptor, extracted = {}) {
   }
 
   // Extract lecture number if present in caption or filename
-  const combined = `${rawFile} ${rawCaption}`;
+  const combined = `${rawFile} ${rawCaption} ${descriptor?.text || ''}`;
   const lecMatch =
     combined.match(/(?:محاضره|محاضرة|lecture|lec)\s*#?\s*(\d{1,2})/i) ||
     combined.match(/\bL(\d{1,2})\b/i);
@@ -377,6 +377,28 @@ export async function loadAuthoritativeFolderTree(db) {
  * Extract structured academic facets (level, term, block, subject, section, keywords)
  * from combined text using bilingual lexicon matching.
  */
+function findLabeledSubject(text, labelPattern) {
+  const source = String(text || '');
+  const match = source.match(new RegExp(`(?:${labelPattern})\\s*[:：-]\\s*([^\\n\\r]+)`, 'i'));
+  if (!match?.[1]) return null;
+  // Stop at the next labelled field in compact metadata lines.
+  const value = match[1]
+    .split(/\s+(?=(?:رقم\s*المحاضرة|رقم\s*المحاضره|نوع\s*المحتوى|نوع\s*الداتا|اسم\s*المادة|اسم\s*الماده|المادة\s*الدراسية|الماده\s*الدراسيه|المسار|path)\s*[:：-])/i)[0]
+    .trim();
+  const candidates = labelPattern.includes('المسار') || labelPattern === 'المسار|path'
+    ? value.split(/[\/|›>]+/).map((part) => part.replace(/^#+/, '').trim())
+    : [value.replace(/^#+/, '').trim()];
+  const entries = BILINGUAL_ACADEMIC_LEXICON.subjects;
+  for (const candidate of candidates) {
+    const normalized = normalizeAcademicToken(candidate);
+    if (!normalized) continue;
+    const entry = entries.find((item) =>
+      [item.canonical, ...item.terms].some((term) => normalizeAcademicToken(term) === normalized)
+    );
+    if (entry) return { canonical: entry.canonical, value: candidate };
+  }
+  return null;
+}
 export function extractBilingualAcademicFacets(combinedText, detectedType = 'doc') {
   const norm = normalizeAcademicToken(combinedText);
   const findFacet = (entries) => {
@@ -730,6 +752,7 @@ async function classifyWithAiProviders(
       detectedType: descriptor.detectedType,
       mimeType: descriptor.mimeType,
       caption: descriptor.caption,
+      text: descriptor.text || null,
       forwardSourceTitle: descriptor.forwardChatTitle,
       batchContext: batchContextText || null,
       documentExcerpt: documentExcerpt ? documentExcerpt.slice(0, 1500) : null,
@@ -946,11 +969,26 @@ export async function classifyAcademicResource({
     .join(' \n ');
 
   let facets = extractBilingualAcademicFacets(metadataCorpus, descriptor.detectedType);
-  let detMatch = matchExistingHierarchyDeterministically(tree, metadataCorpus, facets, hintFolderId);
+  const explicitSubject = findLabeledSubject(
+    metadataCorpus,
+    'اسم\\s*المادة|اسم\\s*الماده|المادة\\s*الدراسية|الماده\\s*الدراسيه|subject'
+  );
+  const pathSubject = findLabeledSubject(metadataCorpus, 'المسار|path');
+  const subjectConflict = Boolean(
+    explicitSubject &&
+    pathSubject &&
+    normalizeAcademicToken(explicitSubject.canonical) !== normalizeAcademicToken(pathSubject.canonical)
+  );
+  // The explicitly labelled subject is authoritative, but a conflict with the
+  // path must never be resolved by guessing or automatic insertion.
+  if (explicitSubject) facets.subject = explicitSubject.canonical;
+  let detMatch = subjectConflict
+    ? { matchedFolderId: null, confidence: 0, closestParentId: 0, matchedNode: null }
+    : matchExistingHierarchyDeterministically(tree, metadataCorpus, facets, hintFolderId);
 
   // Step 1: Try AI provider classification if deterministic confidence is below threshold
   let aiResult = null;
-  if (detMatch.confidence < AUTO_INSERT_CONFIDENCE_THRESHOLD) {
+  if (!subjectConflict && detMatch.confidence < AUTO_INSERT_CONFIDENCE_THRESHOLD) {
     aiResult = await classifyWithAiProviders(db, env, {
       descriptor,
       tree,
@@ -961,11 +999,13 @@ export async function classifyAcademicResource({
   }
 
   // Validate AI result against authoritative hierarchy
-  let resolvedFolderId = detMatch.matchedFolderId;
-  let resolvedConfidence = detMatch.confidence;
-  let classificationSource = detMatch.matchedFolderId ? 'deterministic_hierarchy' : 'heuristic';
+  let resolvedFolderId = subjectConflict ? null : detMatch.matchedFolderId;
+  let resolvedConfidence = subjectConflict ? 0 : detMatch.confidence;
+  let classificationSource = subjectConflict
+    ? 'metadata_conflict_review'
+    : detMatch.matchedFolderId ? 'deterministic_hierarchy' : 'heuristic';
 
-  if (aiResult && aiResult.matchedFolderId && tree.byId.has(Number(aiResult.matchedFolderId))) {
+  if (!subjectConflict && aiResult && aiResult.matchedFolderId && tree.byId.has(Number(aiResult.matchedFolderId))) {
     const aiConf = Number(aiResult.confidence || 0);
     if (aiConf >= resolvedConfidence) {
       resolvedFolderId = Number(aiResult.matchedFolderId);
@@ -1058,7 +1098,11 @@ export async function classifyAcademicResource({
     level: aiResult?.level || facets.level || null,
     term: aiResult?.term || facets.term || null,
     block: aiResult?.block || facets.block || null,
-    subject: aiResult?.subject || facets.subject || null,
+    subject: explicitSubject?.canonical || aiResult?.subject || facets.subject || null,
+    subjectConflict: subjectConflict ? {
+      explicitSubject: explicitSubject.canonical,
+      pathSubject: pathSubject.canonical,
+    } : null,
     section: aiResult?.section || facets.section || null,
     instructorName: normalizeInstructorName(aiResult?.instructorName || extractInstructorName(metadataCorpus)),
     teachingMode: normalizeTeachingMode(aiResult?.teachingMode || metadataCorpus),
@@ -1100,6 +1144,13 @@ export async function classifyAcademicResource({
     (audioResource && (isBookOrReferenceFolder || isVideoOnlyFolder)) ||
     (photoResource && (isBookOrReferenceFolder || isAudioOnlyFolder || isVideoOnlyFolder));
 
+  if (subjectConflict) {
+    matchedNode = null;
+    resolvedFolderId = null;
+    resolvedConfidence = 0;
+    classificationSource = 'metadata_conflict_review';
+  }
+
   if (incompatibleMediaDestination) {
     matchedNode = null;
     resolvedFolderId = null;
@@ -1128,12 +1179,17 @@ export async function classifyAcademicResource({
       ? Number(aiResult.closestParentId)
       : detMatch.closestParentId) || 0;
   const parentNode = closestParentId ? tree.byId.get(closestParentId) : null;
-  const proposedSegments = buildProposedHierarchySegments(tree, closestParentId, mergedFacets, aiResult);
+  const proposedSegments = subjectConflict
+    ? []
+    : buildProposedHierarchySegments(tree, closestParentId, mergedFacets, aiResult);
   const prefixPath = parentNode ? `${parentNode.fullPath} / ` : '';
-  const proposedPathDisplay = `${prefixPath}${proposedSegments.map((s) => s.name).join(' / ')}`;
+  const proposedPathDisplay = subjectConflict
+    ? `تعارض في اسم المادة: ${explicitSubject.canonical} مقابل ${pathSubject.canonical} — يلزم اختيار المادة الصحيحة`
+    : `${prefixPath}${proposedSegments.map((s) => s.name).join(' / ')}`;
 
-  const reason =
-    !tree.nodes.length
+  const reason = subjectConflict
+    ? `تعارضت المادة المحددة صراحةً (${explicitSubject.canonical}) مع المادة المذكورة في المسار (${pathSubject.canonical}). أُوقف الإدراج والإنشاء التلقائيان حتى يختار المالك القسم الصحيح.`
+    : !tree.nodes.length
       ? 'قاعدة البيانات لا تحتوي على أي أقسام أكاديمية مسجلة بعد؛ يتطلب موافقة المالك لإنشاء المسار.'
       : aiResult?.reason ||
         (resolvedConfidence > 0
@@ -1151,6 +1207,7 @@ export async function classifyAcademicResource({
     closestParentId,
     proposedSegments,
     proposedPathDisplay,
+    requiresManualRouting: subjectConflict,
     reason,
   };
 }
