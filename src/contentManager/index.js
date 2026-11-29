@@ -243,6 +243,8 @@ export async function handleContentManagerChannelPost(update, { db, bot, env = {
   });
 }
 
+const escapeContentManagerHtml = (value) => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 async function loadProposalEditDraft(db, jobId) {
   return get(
     db,
@@ -270,12 +272,12 @@ async function buildProposalEditMenu(db, jobId) {
 
   const lines = [
     `🧭 <b>مراجعة بيانات الملف (#${row[0]})</b>`,
-    `📄 العنوان: <b>${String(row[1] || 'غير محدد')}</b>`,
-    `🗂 النوع: <code>${String(row[2] || 'غير محدد')}</code>`,
-    `📚 المادة: <b>${String(meta.subject || 'غير محددة')}</b>`,
-    `👨‍🏫 الدكتور: <b>${String(meta.instructorName || 'غير محدد')}</b>`,
-    `📂 القسم: <b>${String(meta.section || 'غير محدد')}</b>`,
-    `🧱 المسار المقترح: <code>${String(row[7] || 'بحاجة إلى استكمال')}</code>`,
+    `📄 العنوان: <b>${escapeContentManagerHtml(row[1] || 'غير محدد')}</b>`,
+    `🗂 النوع: <code>${escapeContentManagerHtml(row[2] || 'غير محدد')}</code>`,
+    `📚 المادة: <b>${escapeContentManagerHtml(meta.subject || 'غير محددة')}</b>`,
+    `👨‍🏫 الدكتور: <b>${escapeContentManagerHtml(meta.instructorName || 'غير محدد')}</b>`,
+    `📂 القسم: <b>${escapeContentManagerHtml(meta.section || 'غير محدد')}</b>`,
+    `🧱 المسار المقترح: <code>${escapeContentManagerHtml(row[7] || 'بحاجة إلى استكمال')}</code>`,
     '',
     'اختر عنصراً لتعديله. بعد كل تعديل ستعود إلى هذه القائمة لتكمل بقية البيانات بالتسلسل.',
   ];
@@ -289,7 +291,7 @@ async function buildProposalEditMenu(db, jobId) {
   for (let index = 0; index < segments.length; index++) {
     const segment = segments[index] || {};
     keyboard.push([{
-      text: `✏️ تعديل اسم: ${String(segment.name || 'قسم غير مسمى').slice(0, 30)}`,
+      text: `✏️ تعديل اسم: ${escapeContentManagerHtml(String(segment.name || 'قسم غير مسمى').slice(0, 30))}`,
       callback_data: `cm_app_edit_segment:${jobId}:${index}`,
     }]);
   }
