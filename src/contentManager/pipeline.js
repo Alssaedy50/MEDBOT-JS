@@ -429,6 +429,7 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     meta.block ? `🧩 البلوك: <b>${esc(meta.block)}</b>` : '',
     meta.subject ? `📚 المادة: <b>${esc(meta.subject)}</b>` : '',
     meta.section ? `📂 القسم: <b>${esc(meta.section)}</b>` : '',
+    meta.subjectConflict ? `⚠️ <b>تعارض المادة:</b> <b>${esc(meta.subjectConflict.explicitSubject)}</b> مقابل <b>${esc(meta.subjectConflict.pathSubject)}</b>` : '',
   ].filter(Boolean);
 
   // Count how many pending jobs exist in this batch
@@ -1543,7 +1544,11 @@ export async function executeOwnerApprovalDecision(
       segments = [];
     }
     if (!segments.length) {
-      segments = [{ name: extractedMetadata.subject || 'قسم معتمد', nodeType: 'subject' }];
+      return {
+        ok: false,
+        status: 'manual_routing_required',
+        text: '⚠️ لا يمكن إنشاء مسار تلقائياً لأن التصنيف لا يحتوي على عقد مقترحة آمنة. استخدم «اختيار قسم موجود يدوياً» لحسم الوجهة أولاً.',
+      };
     }
 
     const created = await ownerCreateAcademicHierarchyChain(db, env, {
