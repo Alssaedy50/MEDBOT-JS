@@ -460,40 +460,48 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     .filter(Boolean)
     .join('\n');
 
-  const rows = [
-    [
+  const hasSafeProposal = Array.isArray(classification?.proposedSegments) && classification.proposedSegments.length > 0;
+  const rows = [];
+  if (hasSafeProposal) {
+    rows.push([
       {
         text: '✅ اعتماد إنشاء المسار وإدراج الملف',
         callback_data: `cm_app_create:${job.id}`,
       },
-    ],
-    [
+    ]);
+    rows.push([
       {
         text: '📦 اعتماد المسار وإدراج كل ملفات الدفعة المماثلة',
         callback_data: `cm_app_batch_create:${job.id}`,
       },
-    ],
-    [
-      {
-        text: '📂 اختيار قسم موجود يدوياً',
-        callback_data: `cm_app_pick:${job.id}:0`,
-      },
-      {
-        text: '📋 قائمة الدفعات المعلقة',
-        callback_data: 'cm_approvals',
-      },
-    ],
-    [
-      {
-        text: '⏳ تأجيل',
-        callback_data: `cm_app_postpone:${job.id}`,
-      },
-      {
-        text: '❌ رفض',
-        callback_data: `cm_app_reject:${job.id}`,
-      },
-    ],
-  ];
+    ]);
+  }
+  rows.push([
+    {
+      text: '🧭 استكمال المعلومات وتعديل الأسماء',
+      callback_data: `cm_app_edit:${job.id}`,
+    },
+    {
+      text: '📂 اختيار قسم موجود',
+      callback_data: `cm_app_pick:${job.id}:0`,
+    },
+  ]);
+  rows.push([
+    {
+      text: '📋 قائمة الدفعات المعلقة',
+      callback_data: 'cm_approvals',
+    },
+  ]);
+  rows.push([
+    {
+      text: '⏳ تأجيل',
+      callback_data: `cm_app_postpone:${job.id}`,
+    },
+    {
+      text: '❌ رفض',
+      callback_data: `cm_app_reject:${job.id}`,
+    },
+  ]);
 
   try {
     const sent = await bot.sendMessage(ownerId, text, {
@@ -718,6 +726,30 @@ export async function ingestTelegramAcademicMessage({
 
   const descriptor = extractTelegramResourceDescriptor(message);
   if (!descriptor) {
+    const updateFields = Object.keys(message).filter((key) =>
+      ['document', 'photo', 'video', 'video_note', 'animation', 'audio', 'voice', 'sticker', 'text', 'caption'].includes(key)
+    );
+    await recordContentManagerAudit(db, {
+      actorId: from?.id ?? null,
+      actorRole: 'system',
+      action: 'ai_content.unsupported_update',
+      targetType: 'telegram_message',
+      targetId: message.message_id ?? updateId,
+      details: {
+        updateId,
+        chatId: chat?.id ?? null,
+        chatTitle: chat?.title || null,
+        messageFields: updateFields,
+      },
+    });
+    const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+    if (ownerId && bot?.sendMessage) {
+      await bot.sendMessage(
+        ownerId,
+        `⚠️ <b>وصلت رسالة إلى قناة الإدخال ولم تُستوعب.</b>\nرقم الرسالة: <code>${esc(message.message_id ?? 'غير متاح')}</code>\nالحقول المكتشفة: <code>${esc(updateFields.join(', ') || 'غير معروف')}</code>\nلم يتم حذفها أو إدراجها. راجع نوع الرسالة أو أرسلها كملف (Document/Video/Audio).`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
     return { ok: false, status: 'ignored', reason: 'no_extractable_resource' };
   }
   const sourceDescription = [descriptor.caption, descriptor.text]
@@ -790,6 +822,14 @@ export async function ingestTelegramAcademicMessage({
         duplicateOfContentId: dup.duplicateOfContentId,
       },
     });
+    const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+    if (ownerId && bot?.sendMessage) {
+      await bot.sendMessage(
+        ownerId,
+        `♻️ <b>تم استلام ملف لكنه صُنّف كمكرر.</b>\nالمهمة: <code>#${dupJobId}</code>\nالملف: <code>${esc(descriptor.originalFilename)}</code>\nالسبب: <code>${esc(dup.reason)}</code>\nالمورد السابق: <b>${esc(dup.existingTitle || 'غير محدد')}</b>\nلم يُدرج الملف مرة أخرى.`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
     return {
       ok: true,
       status: 'duplicate',
@@ -885,6 +925,14 @@ export async function ingestTelegramAcademicMessage({
             jobId,
           ],
         );
+        const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+        if (ownerId && bot?.sendMessage) {
+          await bot.sendMessage(
+            ownerId,
+            `♻️ <b>تم استلام ملف لكنه مطابق لمورد موجود في القسم.</b>\nالمهمة: <code>#${jobId}</code>\nالملف: <code>${esc(descriptor.originalFilename)}</code>\nالعنوان المطابق: <b>${esc(folderDup.existingTitle || classification.cleanTitle)}</b>`,
+            { parse_mode: 'HTML' },
+          ).catch(() => {});
+        }
         return {
           ok: true,
           status: 'duplicate',
@@ -1033,6 +1081,14 @@ export async function ingestTelegramAcademicMessage({
       details: { error: errMsg },
     });
 
+    const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+    if (ownerId && bot?.sendMessage) {
+      await bot.sendMessage(
+        ownerId,
+        `❌ <b>فشلت معالجة ملف وارد ولم يتم إدراجه.</b>\nالمهمة: <code>#${jobId}</code>\nالملف: <code>${esc(descriptor.originalFilename)}</code>\nالخطأ: <code>${esc(errMsg)}</code>\nيمكنك مراجعة «المهام الفاشلة» وإعادة المحاولة.`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
     return {
       ok: false,
       status: 'failed',
