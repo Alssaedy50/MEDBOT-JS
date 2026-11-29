@@ -228,15 +228,28 @@ export class TelegramTransport {
 
   /** Long-poll for updates. `offset` acknowledges everything below it. */
   async getUpdates(offset = 0, timeout = 30) {
-    return this.call(
-      'getUpdates',
-      {
-        offset,
-        timeout,
-        allowed_updates: POLLING_ALLOWED_UPDATES,
-      },
-      { timeoutMs: (timeout + 10) * 1000 },
-    );
+    try {
+      return await this.call(
+        'getUpdates',
+        {
+          offset,
+          timeout,
+          allowed_updates: POLLING_ALLOWED_UPDATES,
+        },
+        { timeoutMs: (timeout + 10) * 1000 },
+      );
+    } catch (error) {
+      const msg = String(error?.description || error?.message || '');
+      const isTimeoutOrWebhookConflict =
+        error?.status === 409 ||
+        (error?.status === 0 &&
+          /aborted due to timeout|TimeoutError|AbortError|timed out|fetch failed|ECONNRESET|ETIMEDOUT/i.test(msg));
+      if (isTimeoutOrWebhookConflict) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        return [];
+      }
+      throw error;
+    }
   }
 
   getMe() {

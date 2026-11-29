@@ -1,0 +1,363 @@
+/**
+ * Dedicated AI Content Management System — Schema & Strict Structure Permission Guard.
+ *
+ * Works seamlessly with Cloudflare D1 (async `prepare`/`batch`) and Node SQLite
+ * adapters wrapped in the D1 interface.
+ */
+
+import { all, get, run } from '../db/d1/core.js';
+import { addFolder, updateFolderName } from '../db/d1/registry.js';
+
+export const CONTENT_MANAGER_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS ingestion_sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    college_id TEXT NOT NULL DEFAULT 'default',
+    chat_id TEXT NOT NULL,
+    chat_title TEXT DEFAULT NULL,
+    chat_type TEXT DEFAULT 'channel',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    added_by INTEGER NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(college_id, chat_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ingestion_batch_contexts (
+    chat_id TEXT PRIMARY KEY,
+    college_id TEXT NOT NULL DEFAULT 'default',
+    batch_id TEXT NOT NULL,
+    context_text TEXT DEFAULT NULL,
+    hint_folder_id INTEGER DEFAULT NULL,
+    sequence_counter INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS ingestion_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    college_id TEXT NOT NULL DEFAULT 'default',
+    batch_id TEXT NOT NULL,
+    sequence_no INTEGER NOT NULL DEFAULT 1,
+    update_id INTEGER DEFAULT NULL,
+    source_chat_id TEXT NOT NULL,
+    source_chat_title TEXT DEFAULT NULL,
+    source_message_id INTEGER DEFAULT NULL,
+    media_group_id TEXT DEFAULT NULL,
+    actor_id INTEGER DEFAULT NULL,
+    file_id TEXT DEFAULT NULL,
+    file_unique_id TEXT DEFAULT NULL,
+    content_hash TEXT NOT NULL,
+    original_filename TEXT DEFAULT NULL,
+    detected_type TEXT NOT NULL DEFAULT 'doc',
+    mime_type TEXT DEFAULT NULL,
+    file_size INTEGER DEFAULT NULL,
+    caption TEXT DEFAULT NULL,
+    extracted_metadata TEXT DEFAULT NULL,
+    matched_folder_id INTEGER DEFAULT NULL,
+    clean_title TEXT DEFAULT NULL,
+    confidence REAL NOT NULL DEFAULT 0,
+    classification_source TEXT DEFAULT 'ai',
+    status TEXT NOT NULL DEFAULT 'queued',
+    status_reason TEXT DEFAULT NULL,
+    content_id INTEGER DEFAULT NULL,
+    archive_message_id INTEGER DEFAULT NULL,
+    duplicate_of_content_id INTEGER DEFAULT NULL,
+    duplicate_of_job_id INTEGER DEFAULT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT DEFAULT NULL,
+    notification_message_id INTEGER DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS structure_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    college_id TEXT NOT NULL DEFAULT 'default',
+    job_id INTEGER NOT NULL,
+    batch_id TEXT NOT NULL,
+    closest_parent_id INTEGER NOT NULL DEFAULT 0,
+    proposed_path_json TEXT NOT NULL,
+    proposed_path_display TEXT NOT NULL,
+    extracted_info_json TEXT DEFAULT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    decided_by INTEGER DEFAULT NULL,
+    decided_at TIMESTAMP DEFAULT NULL,
+    created_folder_id INTEGER DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (job_id) REFERENCES ingestion_jobs(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ing_jobs_status ON ingestion_jobs(college_id, status, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ing_jobs_batch ON ingestion_jobs(batch_id, sequence_no ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ing_jobs_hash ON ingestion_jobs(college_id, content_hash)`,
+  `CREATE INDEX IF NOT EXISTS idx_ing_jobs_fuid ON ingestion_jobs(college_id, file_unique_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ing_jobs_fid ON ingestion_jobs(college_id, file_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_struct_prop_status ON structure_proposals(college_id, status, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_struct_prop_job ON structure_proposals(job_id)`,
+];
+
+const initializedDbs = new WeakSet();
+
+export async function ensureContentManagerSchema(db) {
+  if (!db || typeof db !== 'object') return;
+  if (initializedDbs.has(db)) return;
+  if (typeof db.prepare === 'function' && typeof db.batch === 'function') {
+    try {
+      await db.batch(CONTENT_MANAGER_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+      initializedDbs.add(db);
+      return;
+    } catch {
+      // Fallback to sequential execution
+    }
+  }
+  if (typeof db.prepare === 'function') {
+    for (const sql of CONTENT_MANAGER_SCHEMA_STATEMENTS) {
+      await run(db, sql).catch(() => {});
+    }
+    initializedDbs.add(db);
+  }
+}
+
+/**
+ * Custom security error thrown whenever a non-owner or AI attempts to mutate
+ * academic hierarchy structure.
+ */
+export class StructurePermissionError extends Error {
+  constructor(message = 'Only the platform owner can authorize academic structure changes.', code = 'AI_STRUCTURE_MUTATION_FORBIDDEN') {
+    super(message);
+    this.name = 'StructurePermissionError';
+    this.code = code;
+  }
+}
+
+/**
+ * Resolve the authoritative Platform Owner Telegram ID.
+ */
+export async function resolveOwnerTelegramId(db, env = {}) {
+  const envOwner = Number.parseInt(
+    String(env?.PLATFORM_OWNER_ID || env?.ADMIN_ID || '').trim(),
+    10,
+  );
+  if (Number.isSafeInteger(envOwner) && envOwner > 0) {
+    return envOwner;
+  }
+  if (db) {
+    const settingRow = await get(
+      db,
+      "SELECT value FROM settings WHERE key = 'owner_id' LIMIT 1",
+    ).catch(() => null);
+    const fromSetting = Number.parseInt(String(settingRow?.[0] ?? '').trim(), 10);
+    if (Number.isSafeInteger(fromSetting) && fromSetting > 0) return fromSetting;
+
+    const adminRow = await get(
+      db,
+      "SELECT telegram_id FROM admins WHERE role = 'owner' ORDER BY added_at ASC LIMIT 1",
+    ).catch(() => null);
+    const fromAdmin = Number.parseInt(String(adminRow?.[0] ?? '').trim(), 10);
+    if (Number.isSafeInteger(fromAdmin) && fromAdmin > 0) return fromAdmin;
+  }
+  return null;
+}
+
+/**
+ * Check if `userId` is strictly the Platform Owner.
+ */
+export async function isStrictPlatformOwner(db, userId, env = {}) {
+  const uid = Number(userId);
+  if (!Number.isSafeInteger(uid) || uid <= 0) return false;
+  const ownerId = await resolveOwnerTelegramId(db, env);
+  if (ownerId && uid === ownerId) return true;
+  if (db) {
+    const row = await get(
+      db,
+      "SELECT 1 FROM admins WHERE telegram_id = ? AND role = 'owner' LIMIT 1",
+      [uid],
+    ).catch(() => null);
+    if (row) return true;
+  }
+  return false;
+}
+
+/**
+ * Record an audit log entry in `audit_log`.
+ */
+export async function recordContentManagerAudit(
+  db,
+  { actorId = null, actorRole = 'system', action, targetType = null, targetId = null, details = null },
+) {
+  if (!db) return;
+  const detailsText =
+    details && typeof details === 'object' ? JSON.stringify(details) : String(details ?? '');
+  await run(
+    db,
+    `INSERT INTO audit_log (actor_id, actor_role, action, target_type, target_id, details)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [
+      actorId !== null && actorId !== undefined ? Number(actorId) : null,
+      String(actorRole || 'system'),
+      String(action),
+      targetType ? String(targetType) : null,
+      targetId !== null && targetId !== undefined ? String(targetId) : null,
+      detailsText.slice(0, 1000),
+    ],
+  ).catch(() => {});
+}
+
+/**
+ * CRITICAL SECURITY REQUIREMENT (#5):
+ * Enforce at the database/service operation level that ONLY the platform owner
+ * can create, rename, delete, or modify academic hierarchy entities.
+ *
+ * The AI (`actorRole === 'ai'` or `source === 'ai'`) or any non-owner user is
+ * strictly blocked and logged in `audit_log`.
+ */
+export async function assertOwnerStructureAuthorization(
+  db,
+  actorId,
+  env = {},
+  { operation = 'mutate_structure', actorRole = 'owner', target = null } = {},
+) {
+  const roleStr = String(actorRole || '').toLowerCase();
+  if (roleStr === 'ai' || roleStr === 'ai_auto' || roleStr === 'classifier' || actorId === 'ai') {
+    await recordContentManagerAudit(db, {
+      actorId: null,
+      actorRole: 'ai',
+      action: 'security.ai_structure_mutation_blocked',
+      targetType: 'folder',
+      targetId: target,
+      details: { operation, reason: 'AI is strictly forbidden from mutating academic structure' },
+    });
+    throw new StructurePermissionError(
+      'محظور أمنياً: لا يُسمح للذكاء الاصطناعي بإنشاء أو تعديل أو حذف الأقسام الأكاديمية تلقائياً.',
+      'AI_STRUCTURE_MUTATION_FORBIDDEN',
+    );
+  }
+
+  const isOwner = await isStrictPlatformOwner(db, actorId, env);
+  if (!isOwner) {
+    await recordContentManagerAudit(db, {
+      actorId: Number.isSafeInteger(Number(actorId)) ? Number(actorId) : null,
+      actorRole: roleStr || 'unauthorized',
+      action: 'security.unauthorized_structure_mutation_blocked',
+      targetType: 'folder',
+      targetId: target,
+      details: { operation, actorId },
+    });
+    throw new StructurePermissionError(
+      'محظور أمنياً: فقط مالك المنصة يملك صلاحية إنشاء أو تعديل أو حذف الهيكل الأكاديمي.',
+      'OWNER_AUTHORIZATION_REQUIRED',
+    );
+  }
+  return true;
+}
+
+/**
+ * Owner-authorized creation of a single folder or an entire missing hierarchy chain.
+ * Enforces `assertOwnerStructureAuthorization` before touching the `folders` table.
+ */
+export async function ownerCreateAcademicHierarchyChain(
+  db,
+  env,
+  { ownerId, actorRole = 'owner', parentFolderId = 0, segments = [] },
+) {
+  await assertOwnerStructureAuthorization(db, ownerId, env, {
+    operation: 'create_academic_hierarchy',
+    actorRole,
+    target: segments.map((s) => s.name || s).join(' / '),
+  });
+
+  let currentParentId = Number(parentFolderId) || 0;
+  const createdFolders = [];
+
+  for (const seg of segments) {
+    const rawName = typeof seg === 'string' ? seg : seg?.name;
+    const nodeType = (typeof seg === 'object' && seg?.nodeType) ? seg.nodeType : 'general';
+    const cleanName = String(rawName ?? '').trim();
+    if (!cleanName) continue;
+
+    // Check if child with same normalized name already exists under currentParentId
+    const siblings = await all(
+      db,
+      'SELECT id, name, node_type FROM folders WHERE COALESCE(parent_id, 0) = ?',
+      [currentParentId],
+    );
+    const existing = siblings.find(
+      (row) => normalizeAcademicToken(row[1]) === normalizeAcademicToken(cleanName),
+    );
+    if (existing) {
+      currentParentId = Number(existing[0]);
+      continue;
+    }
+
+    const newId = await addFolder(db, currentParentId, cleanName, nodeType, 0);
+    currentParentId = Number(newId);
+    createdFolders.push({ id: currentParentId, name: cleanName, nodeType, parentId: currentParentId });
+  }
+
+  if (createdFolders.length > 0) {
+    await recordContentManagerAudit(db, {
+      actorId: Number(ownerId),
+      actorRole: 'owner',
+      action: 'owner_structure.create_hierarchy',
+      targetType: 'folder',
+      targetId: currentParentId,
+      details: { createdFolders },
+    });
+  }
+
+  return { leafFolderId: currentParentId, createdFolders };
+}
+
+export async function ownerRenameAcademicFolder(
+  db,
+  env,
+  { ownerId, actorRole = 'owner', folderId, newName },
+) {
+  await assertOwnerStructureAuthorization(db, ownerId, env, {
+    operation: 'rename_academic_folder',
+    actorRole,
+    target: folderId,
+  });
+  const clean = String(newName ?? '').trim();
+  if (!clean) throw new Error('Folder name cannot be empty');
+  await updateFolderName(db, Number(folderId), clean);
+  await recordContentManagerAudit(db, {
+    actorId: Number(ownerId),
+    actorRole: 'owner',
+    action: 'owner_structure.rename_folder',
+    targetType: 'folder',
+    targetId: folderId,
+    details: { newName: clean },
+  });
+  return true;
+}
+
+export async function ownerDeleteAcademicFolder(
+  db,
+  env,
+  { ownerId, actorRole = 'owner', folderId },
+) {
+  await assertOwnerStructureAuthorization(db, ownerId, env, {
+    operation: 'delete_academic_folder',
+    actorRole,
+    target: folderId,
+  });
+  const fid = Number(folderId);
+  await run(db, 'DELETE FROM folders WHERE id = ?', [fid]);
+  await recordContentManagerAudit(db, {
+    actorId: Number(ownerId),
+    actorRole: 'owner',
+    action: 'owner_structure.delete_folder',
+    targetType: 'folder',
+    targetId: fid,
+  });
+  return true;
+}
+
+export function normalizeAcademicToken(value) {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[_\-./\\()[\]{}:;,،؟?!]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}

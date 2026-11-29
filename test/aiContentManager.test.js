@@ -1,0 +1,648 @@
+/* global Request, Response */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+
+import worker from '../src/worker.js';
+import { getD1SchemaSql } from '../src/db/d1/migrations.js';
+import { all, get, run } from '../src/db/d1/core.js';
+import { addFolder, getFiles } from '../src/db/d1/registry.js';
+import { decodeArchiveMeta } from '../src/telegram/workerAdmin.js';
+import {
+  ensureContentManagerSchema,
+  executeOwnerApprovalDecision,
+  ingestTelegramAcademicMessage,
+  ingestTelegramBatch,
+  ownerCreateAcademicHierarchyChain,
+  ownerDeleteAcademicFolder,
+  ownerRenameAcademicFolder,
+  registerAuthorizedInputSource,
+  retryFailedIngestionJobs,
+  StructurePermissionError,
+} from '../src/contentManager/index.js';
+
+function createSqliteD1() {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(getD1SchemaSql());
+
+  function createPrepared(sql, boundParams = []) {
+    return {
+      bind(...params) {
+        return createPrepared(sql, params.map((p) => (p === undefined ? null : p)));
+      },
+      async raw() {
+        const stmt = sqlite.prepare(sql);
+        stmt.setReturnArrays(true);
+        return stmt.all(...boundParams);
+      },
+      async all() {
+        const stmt = sqlite.prepare(sql);
+        return { results: stmt.all(...boundParams) };
+      },
+      async first(colName) {
+        const stmt = sqlite.prepare(sql);
+        const row = stmt.get(...boundParams);
+        if (!row) return null;
+        return colName ? row[colName] : row;
+      },
+      async run() {
+        const stmt = sqlite.prepare(sql);
+        const res = stmt.run(...boundParams);
+        return {
+          success: true,
+          meta: {
+            changes: Number(res.changes ?? 0),
+            last_row_id: Number(res.lastInsertRowid ?? 0),
+          },
+          results: [],
+        };
+      },
+    };
+  }
+
+  return {
+    _sqlite: sqlite,
+    prepare(sql) {
+      return createPrepared(sql);
+    },
+    async exec(sql) {
+      sqlite.exec(sql);
+      return { count: 1, duration: 1 };
+    },
+    async batch(statements) {
+      const out = [];
+      for (const stmt of statements) {
+        out.push(await stmt.run());
+      }
+      return out;
+    },
+  };
+}
+
+function createFakeBot({ fileContentsById = {} } = {}) {
+  const calls = [];
+  let nextMsgId = 500;
+  let downloadCalls = 0;
+
+  async function record(method, payload) {
+    const message_id = ++nextMsgId;
+    calls.push({ method, payload, message_id });
+    return { message_id };
+  }
+
+  return {
+    calls,
+    getDownloadCalls: () => downloadCalls,
+    sendMessage: (chatId, text, options = {}) =>
+      record('sendMessage', { chat_id: chatId, text, ...options }),
+    editMessageText: (text, options = {}) =>
+      record('editMessageText', { text, ...options }),
+    answerCallbackQuery: (id, options = {}) =>
+      record('answerCallbackQuery', { callback_query_id: id, ...options }),
+    sendDocument: (chatId, document, options = {}) =>
+      record('sendDocument', { chat_id: chatId, document, ...options }),
+    sendPhoto: (chatId, photo, options = {}) =>
+      record('sendPhoto', { chat_id: chatId, photo, ...options }),
+    sendVideo: (chatId, video, options = {}) =>
+      record('sendVideo', { chat_id: chatId, video, ...options }),
+    sendAudio: (chatId, audio, options = {}) =>
+      record('sendAudio', { chat_id: chatId, audio, ...options }),
+    getChat: async (chatId) => ({ id: chatId, title: 'Archive Channel', type: 'channel' }),
+    downloadFileText: async (fileId) => {
+      downloadCalls += 1;
+      if (fileContentsById[fileId]) return fileContentsById[fileId];
+      throw new Error('file_not_mocked');
+    },
+  };
+}
+
+test('1. Strict Academic Structure Permissions: blocks AI and non-owners at the DB/service level while allowing the Platform Owner', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+
+  // 1. AI attempt to mutate academic structure MUST throw StructurePermissionError
+  await assert.rejects(
+    () =>
+      ownerCreateAcademicHierarchyChain(db, env, {
+        ownerId: 1001,
+        actorRole: 'ai',
+        parentFolderId: 0,
+        segments: [{ name: 'قسم أنشأه الذكاء الاصطناعي', nodeType: 'subject' }],
+      }),
+    (err) =>
+      err instanceof StructurePermissionError &&
+      err.code === 'AI_STRUCTURE_MUTATION_FORBIDDEN',
+  );
+
+  // 2. Non-owner user attempt to create structure MUST throw StructurePermissionError
+  await assert.rejects(
+    () =>
+      ownerCreateAcademicHierarchyChain(db, env, {
+        ownerId: 9999,
+        actorRole: 'admin',
+        parentFolderId: 0,
+        segments: [{ name: 'قسم غير مصرح', nodeType: 'subject' }],
+      }),
+    (err) =>
+      err instanceof StructurePermissionError &&
+      err.code === 'OWNER_AUTHORIZATION_REQUIRED',
+  );
+
+  // 3. Non-owner attempt to rename or delete folder MUST throw
+  await assert.rejects(
+    () =>
+      ownerRenameAcademicFolder(db, env, {
+        ownerId: 9999,
+        folderId: 1,
+        newName: 'اسم مخترق',
+      }),
+    StructurePermissionError,
+  );
+  await assert.rejects(
+    () =>
+      ownerDeleteAcademicFolder(db, env, {
+        ownerId: 'ai',
+        actorRole: 'ai',
+        folderId: 1,
+      }),
+    StructurePermissionError,
+  );
+
+  // Verify zero folders were created by unauthorized attempts and audit_log recorded the blocks
+  const foldersCount = await get(db, 'SELECT COUNT(*) FROM folders');
+  assert.equal(Number(foldersCount[0]), 0);
+
+  const securityLogs = await all(
+    db,
+    "SELECT action FROM audit_log WHERE action LIKE 'security.%'",
+  );
+  assert.ok(securityLogs.length >= 3);
+
+  // 4. Platform Owner (1001) CAN create academic structure
+  const created = await ownerCreateAcademicHierarchyChain(db, env, {
+    ownerId: 1001,
+    actorRole: 'owner',
+    parentFolderId: 0,
+    segments: [
+      { name: 'السنة الثانية', nodeType: 'year' },
+      { name: 'الفصل الأول', nodeType: 'term' },
+      { name: 'بلوك القلب والأوعية الدموية (CVS)', nodeType: 'block' },
+      { name: 'علم الأمراض (Pathology)', nodeType: 'subject' },
+      { name: 'محاضرات', nodeType: 'document' },
+    ],
+  });
+  assert.ok(created.leafFolderId > 0);
+  assert.equal(created.createdFolders.length, 5);
+});
+
+test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering & Compact Hidden-Detail Archive Sync', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = {
+    DB: db,
+    ADMIN_ID: '1001',
+    PLATFORM_OWNER_ID: '1001',
+    MEDBOT_ARCHIVE_CHANNEL: '-100888999000',
+  };
+
+  // Seed authoritative academic hierarchy
+  const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
+  const t1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  const cvs = await addFolder(db, t1, 'بلوك القلب والأوعية الدموية (CVS)', 'block');
+  const patho = await addFolder(db, cvs, 'علم الأمراض (Pathology)', 'subject');
+  const pathoLectures = await addFolder(db, patho, 'محاضرات', 'document');
+  const pathoMcq = await addFolder(db, patho, 'بنوك أسئلة واختبارات', 'mcq');
+  const anat = await addFolder(db, cvs, 'التشريح (Anatomy)', 'subject');
+  const anatAudio = await addFolder(db, anat, 'تسجيلات صوتية', 'audio');
+
+  const bot = createFakeBot({
+    fileContentsById: {
+      file_ambiguous_scan: 'Second Year Semester 1 Cardiovascular Block Pathology Lecture 4 Myocardial Infarction',
+    },
+  });
+
+  // Send a batch of 5 diverse items (English PDF, Arabic PPTX, Audio, MCQ Word doc, and an ambiguous scan requiring content inspection)
+  const batchMessages = [
+    {
+      message_id: 101,
+      chat: { id: -100111222333, title: 'قناة إدخال الدفعات', type: 'channel' },
+      document: {
+        file_id: 'file_patho_lec1_pdf',
+        file_unique_id: 'uid_patho_lec1',
+        file_name: 'CVS_Pathology_Lecture_1_Atherosclerosis.pdf',
+        mime_type: 'application/pdf',
+        file_size: 102400,
+      },
+      caption: 'Year 2 Semester 1 Cardiovascular Pathology Lecture 1',
+    },
+    {
+      message_id: 102,
+      chat: { id: -100111222333, title: 'قناة إدخال الدفعات', type: 'channel' },
+      document: {
+        file_id: 'file_patho_lec2_pptx',
+        file_unique_id: 'uid_patho_lec2',
+        file_name: 'محاضرة_2_باثولوجي_بلوك_القلب_سنة_ثانية.pptx',
+        mime_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        file_size: 204800,
+      },
+      caption: 'السنة الثانية الفصل الأول بلوك القلب باثولوجي محاضرات',
+    },
+    {
+      message_id: 103,
+      chat: { id: -100111222333, title: 'قناة إدخال الدفعات', type: 'channel' },
+      audio: {
+        file_id: 'file_anat_audio1',
+        file_unique_id: 'uid_anat_audio1',
+        file_name: 'Heart_Anatomy_Recording_1.mp3',
+        mime_type: 'audio/mpeg',
+        file_size: 512000,
+      },
+      caption: 'تسجيل تشريح القلب السنة الثانية الفصل الأول بلوك القلب',
+    },
+    {
+      message_id: 104,
+      chat: { id: -100111222333, title: 'قناة إدخال الدفعات', type: 'channel' },
+      document: {
+        file_id: 'file_patho_mcq_docx',
+        file_unique_id: 'uid_patho_mcq1',
+        file_name: 'CVS_Pathology_MCQ_Bank_Final.docx',
+        mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        file_size: 84000,
+      },
+      caption: 'بنك أسئلة باثولوجي بلوك القلب السنة الثانية الفصل الأول',
+    },
+    {
+      message_id: 105,
+      chat: { id: -100111222333, title: 'قناة إدخال الدفعات', type: 'channel' },
+      document: {
+        file_id: 'file_ambiguous_scan',
+        file_unique_id: 'uid_ambiguous_scan',
+        file_name: 'scan_0004.pdf',
+        mime_type: 'application/pdf',
+        file_size: 64000,
+      },
+      caption: '',
+    },
+  ];
+
+  // Clear batch hint before testing the ambiguous scan alone, or run the first 4 as a batch
+  const batchResults = await ingestTelegramBatch({
+    db,
+    bot,
+    env,
+    messages: batchMessages.slice(0, 4),
+  });
+
+  assert.equal(batchResults.length, 4);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(batchResults[i].ok, true);
+    assert.equal(batchResults[i].status, 'inserted');
+    assert.equal(batchResults[i].sequenceNo, i + 1, 'Batch items must preserve sequential order');
+  }
+
+  assert.equal(batchResults[0].folderId, pathoLectures);
+  assert.equal(batchResults[1].folderId, pathoLectures);
+  assert.equal(batchResults[2].folderId, anatAudio);
+  assert.equal(batchResults[3].folderId, pathoMcq);
+
+  // Verify the first 4 files did NOT trigger document content download (metadata was sufficient)
+  assert.equal(bot.getDownloadCalls(), 0);
+
+  // Now test Step 6: Selective Document Content Reading when filename/caption are insufficient
+  const differentChatAmbiguousMsg = {
+    ...batchMessages[4],
+    chat: { id: -100777888999, title: 'General Scans', type: 'channel' },
+  };
+  const scanRes = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: differentChatAmbiguousMsg,
+  });
+  assert.equal(bot.getDownloadCalls(), 1, 'Must inspect document text when filename/caption are ambiguous');
+  assert.equal(scanRes.status, 'inserted');
+  assert.equal(scanRes.folderId, pathoLectures);
+
+  // Verify Compact Hidden-Detail Archive Channel posts:
+  // 1. Sent to Archive Channel (-100888999000)
+  // 2. First line is ONLY the file icon + clean title (no long visible notes)
+  // 3. All academic details + MEDBOT_META are hidden inside `<blockquote expandable>...</blockquote>`
+  const archiveCalls = bot.calls.filter(
+    (c) => String(c.payload.chat_id) === '-100888999000',
+  );
+  assert.equal(archiveCalls.length, 5, 'Each of the 5 inserted items is archived exactly once');
+
+  const firstArchiveCaption = archiveCalls[0].payload.caption;
+  const captionLines = firstArchiveCaption.split('\n');
+  assert.match(captionLines[0], /^📄 <b>.+<\/b>/, 'Top visible line must only show the clean title');
+  assert.match(firstArchiveCaption, /<blockquote expandable>[\s\S]+<\/blockquote>/, 'Details must be hidden inside expandable blockquote');
+  const decoded = decodeArchiveMeta(firstArchiveCaption);
+  assert.ok(decoded, 'Archive post must carry recoverable MEDBOT_META');
+  assert.equal(decoded.c[0][0], 'السنة الثانية');
+  assert.equal(decoded.c[3][0], 'علم الأمراض (Pathology)');
+  assert.equal(decoded.c[4][0], 'محاضرات');
+});
+
+test('3. Duplicate Prevention & Self-Archive Loop Protection', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = {
+    DB: db,
+    ADMIN_ID: '1001',
+    PLATFORM_OWNER_ID: '1001',
+    MEDBOT_ARCHIVE_CHANNEL: '-100888999000',
+  };
+
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const anat = await addFolder(db, y1, 'التشريح (Anatomy)', 'subject');
+  const lectures = await addFolder(db, anat, 'محاضرات', 'document');
+
+  const bot = createFakeBot();
+
+  const msg = {
+    message_id: 201,
+    chat: { id: -100111222333, title: 'Input Channel', type: 'channel' },
+    document: {
+      file_id: 'file_anat_1',
+      file_unique_id: 'unique_anat_1',
+      file_name: 'Year_1_Anatomy_Lecture_1.pdf',
+      mime_type: 'application/pdf',
+      file_size: 50000,
+    },
+    caption: 'السنة الأولى التشريح محاضرات',
+  };
+
+  // First ingestion -> inserted & archived
+  const res1 = await ingestTelegramAcademicMessage({ db, bot, env, message: msg });
+  assert.equal(res1.status, 'inserted');
+  assert.equal(res1.folderId, lectures);
+
+  const archiveCountAfterFirst = bot.calls.filter(
+    (c) => String(c.payload.chat_id) === '-100888999000',
+  ).length;
+  assert.equal(archiveCountAfterFirst, 1);
+
+  // Second ingestion of the same file -> detected as duplicate, NOT re-inserted or re-archived
+  const res2 = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: { ...msg, message_id: 202 },
+  });
+  assert.equal(res2.status, 'duplicate');
+  assert.equal(res2.duplicateOfContentId, res1.contentId);
+
+  const filesInFolder = await getFiles(db, lectures);
+  assert.equal(filesInFolder.length, 1, 'Duplicate file must not be inserted twice');
+
+  const archiveCountAfterSecond = bot.calls.filter(
+    (c) => String(c.payload.chat_id) === '-100888999000',
+  ).length;
+  assert.equal(archiveCountAfterSecond, 1, 'Duplicate file must not be sent to Archive Channel twice');
+
+  // Self-Archive Loop Protection: message coming from the Archive Channel itself is strictly ignored
+  const archiveSelfPost = {
+    message_id: 301,
+    chat: { id: -100888999000, title: 'Archive Channel', type: 'channel' },
+    document: {
+      file_id: 'file_from_archive',
+      file_unique_id: 'unique_from_archive',
+      file_name: 'Year_1_Anatomy_Lecture_2.pdf',
+      mime_type: 'application/pdf',
+    },
+    caption: '📄 <b>محاضرة 2</b>\n<blockquote expandable>🔖 <code>MEDBOT_META:eyJjIjpbXX0</code></blockquote>',
+  };
+  const selfRes = await ingestTelegramAcademicMessage({ db, bot, env, message: archiveSelfPost });
+  assert.equal(selfRes.status, 'ignored_archive_self');
+});
+
+test('4. Owner Approval Workflow: pauses when destination is missing, notifies Owner, and executes batch approval only on Owner authorization', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = {
+    DB: db,
+    ADMIN_ID: '1001',
+    PLATFORM_OWNER_ID: '1001',
+    MEDBOT_ARCHIVE_CHANNEL: '-100888999000',
+  };
+  const bot = createFakeBot();
+
+  // Database has NO folders yet -> AI cannot create folders independently; must pause and send Owner approval request
+  const batchOfNewSubject = [
+    {
+      message_id: 401,
+      chat: { id: -100444555666, title: 'Input Channel', type: 'channel' },
+      document: {
+        file_id: 'file_pharma_1',
+        file_unique_id: 'uid_pharma_1',
+        file_name: 'Year_3_Pharmacology_Lecture_1_Autonomic.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'السنة الثالثة الفصل الأول علم الأدوية محاضرات 1',
+    },
+    {
+      message_id: 402,
+      chat: { id: -100444555666, title: 'Input Channel', type: 'channel' },
+      document: {
+        file_id: 'file_pharma_2',
+        file_unique_id: 'uid_pharma_2',
+        file_name: 'Year_3_Pharmacology_Lecture_2_Cholinergic.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'السنة الثالثة الفصل الأول علم الأدوية محاضرات 2',
+    },
+  ];
+
+  const results = await ingestTelegramBatch({ db, bot, env, messages: batchOfNewSubject });
+  assert.equal(results[0].status, 'pending_approval');
+  assert.equal(results[1].status, 'pending_approval');
+
+  // Verify NO folders and NO content were created without Owner approval
+  const foldersBefore = await get(db, 'SELECT COUNT(*) FROM folders');
+  const contentBefore = await get(db, 'SELECT COUNT(*) FROM content');
+  assert.equal(Number(foldersBefore[0]), 0);
+  assert.equal(Number(contentBefore[0]), 0);
+
+  // Verify Owner (1001) received immediate Telegram notification with approval buttons
+  const ownerAlerts = bot.calls.filter(
+    (c) => c.method === 'sendMessage' && Number(c.payload.chat_id) === 1001,
+  );
+  assert.equal(ownerAlerts.length, 2);
+  assert.match(ownerAlerts[0].payload.text, /طلب موافقة المالك/);
+  assert.match(ownerAlerts[0].payload.text, /Year_3_Pharmacology_Lecture_1_Autonomic\.pdf/);
+
+  // Verify non-owner cannot approve the proposal
+  await assert.rejects(
+    () =>
+      executeOwnerApprovalDecision(db, bot, env, {
+        ownerId: 9999,
+        jobId: results[0].jobId,
+        action: 'approve_create',
+      }),
+    StructurePermissionError,
+  );
+
+  // Platform Owner (1001) approves the batch (`approve_batch_create`)
+  const approvalRes = await executeOwnerApprovalDecision(db, bot, env, {
+    ownerId: 1001,
+    jobId: results[0].jobId,
+    action: 'approve_batch_create',
+  });
+  assert.equal(approvalRes.ok, true);
+  assert.equal(approvalRes.status, 'inserted');
+  assert.equal(approvalRes.batchInsertedCount, 2);
+
+  // Verify hierarchy was created and both files in the batch were inserted in sequential order and archived
+  const contentAfter = await all(db, 'SELECT id, title, folder_id FROM content ORDER BY id ASC');
+  assert.equal(contentAfter.length, 2);
+  assert.equal(contentAfter[0][2], approvalRes.folderId);
+  assert.equal(contentAfter[1][2], approvalRes.folderId);
+
+  const archivePosts = bot.calls.filter(
+    (c) => String(c.payload.chat_id) === '-100888999000',
+  );
+  assert.equal(archivePosts.length, 2);
+});
+
+test('5. Exclusive Bot Purpose & Strict Input-Channel Authorization via Webhook', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const webhookSecret = 'cm-webhook-secret-2026';
+  const botToken = '123456789:AAH_content_manager_test_token_12345';
+  const env = {
+    DB: db,
+    ADMIN_ID: '1001',
+    PLATFORM_OWNER_ID: '1001',
+    BOT_TOKEN: botToken,
+    TELEGRAM_WEBHOOK_SECRET: webhookSecret,
+    MEDBOT_ARCHIVE_CHANNEL: '-100888999000',
+  };
+
+  // Intercept outgoing Telegram API calls
+  const sentMessages = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const urlStr = String(url);
+    const match = urlStr.match(/^https:\/\/api\.telegram\.org\/bot([^/]+)\/([A-Za-z0-9_]+)/);
+    if (!match) return originalFetch(url, options);
+    const [, , method] = match;
+    const payload = options.body ? JSON.parse(String(options.body)) : {};
+    sentMessages.push({ method, payload });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: sentMessages.length + 10 } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    // 1. Non-owner student (8888) sends /start -> blocked with Dedicated Content Manager Notice
+    const studentReq = new Request('https://medbot.example.workers.dev/telegram/webhook', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+      },
+      body: JSON.stringify({
+        update_id: 7001,
+        message: {
+          message_id: 1,
+          from: { id: 8888, first_name: 'Student' },
+          chat: { id: 8888, type: 'private' },
+          text: '/start',
+        },
+      }),
+    });
+    const studentRes = await worker.fetch(studentReq, env, {});
+    assert.equal(studentRes.status, 200);
+    assert.equal(sentMessages.length, 1);
+    assert.match(sentMessages[0].payload.text, /مخصص حصرياً لاستقبال وتصنيف وإدارة الداتا الأكاديمية/);
+
+    // 2. Platform Owner (1001) sends /start -> receives Dedicated Owner Control Interface
+    sentMessages.length = 0;
+    const ownerReq = new Request('https://medbot.example.workers.dev/telegram/webhook', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+      },
+      body: JSON.stringify({
+        update_id: 7002,
+        message: {
+          message_id: 2,
+          from: { id: 1001, first_name: 'Owner' },
+          chat: { id: 1001, type: 'private' },
+          text: '/start',
+        },
+      }),
+    });
+    const ownerRes = await worker.fetch(ownerReq, env, {});
+    assert.equal(ownerRes.status, 200);
+    assert.equal(sentMessages.length, 1);
+    assert.match(sentMessages[0].payload.text, /نظام MEDBOT الذكي لإدارة واستيعاب المحتوى الأكاديمي/);
+    const callbacks = sentMessages[0].payload.reply_markup.inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.ok(callbacks.includes('cm_approvals'));
+    assert.ok(callbacks.includes('cm_inserted'));
+    assert.ok(callbacks.includes('cm_duplicates'));
+    assert.ok(callbacks.includes('cm_failed'));
+    assert.ok(callbacks.includes('cm_channels'));
+    assert.ok(callbacks.includes('cm_ai'));
+    assert.ok(callbacks.includes('cm_logs'));
+    assert.ok(!callbacks.includes('resources'), 'Student library button must not be exposed');
+    assert.ok(!callbacks.includes('pf_hub'), 'Multi-college provisioning must not be exposed');
+
+    // 3. Test strict input channel whitelist: register -100123456 as the only allowed input channel and enable strict whitelist
+    await registerAuthorizedInputSource(db, env, {
+      ownerId: 1001,
+      chatId: '-100123456',
+      chatTitle: 'Authorized Input Channel',
+    });
+    await run(
+      db,
+      "INSERT INTO settings(key, value) VALUES('input_strict_whitelist', '1') ON CONFLICT(key) DO UPDATE SET value='1'",
+    );
+
+    const unauthorizedPost = await ingestTelegramAcademicMessage({
+      db,
+      env,
+      message: {
+        message_id: 99,
+        chat: { id: -100999999, title: 'Unauthorized Channel', type: 'channel' },
+        document: { file_id: 'f_unauth', file_unique_id: 'u_unauth', file_name: 'Anatomy.pdf' },
+      },
+    });
+    assert.equal(unauthorizedPost.status, 'unauthorized_source');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('6. Retry Engine recovers failed processing jobs', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const physio = await addFolder(db, y1, 'علم وظائف الأعضاء (Physiology)', 'subject');
+  const lectures = await addFolder(db, physio, 'محاضرات', 'document');
+
+  // Insert a simulated failed job
+  await run(
+    db,
+    `INSERT INTO ingestion_jobs (
+      college_id, batch_id, sequence_no, source_chat_id, file_id, file_unique_id,
+      content_hash, original_filename, detected_type, caption, status, attempts, error_message
+    ) VALUES ('default', 'b_fail_1', 1, '-100111', 'file_physio_retry', 'uid_physio_retry', 'hash_retry_1', 'Year_1_Physiology_Lecture_1.pdf', 'pdf', 'السنة الأولى فسيولوجي محاضرات', 'failed', 1, 'temporary_ai_timeout')`,
+  );
+
+  const retryRes = await retryFailedIngestionJobs(db, bot, env, { ownerId: 1001 });
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryRes.retried, 1);
+  assert.equal(retryRes.inserted, 1);
+
+  const files = await getFiles(db, lectures);
+  assert.equal(files.length, 1);
+});

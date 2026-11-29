@@ -100,6 +100,24 @@ import {
   verifyUserPlatformMembership,
 } from './platform/index.js';
 
+import {
+  buildAuditLogsScreen,
+  buildChannelsConfigScreen,
+  buildContentManagerHome,
+  buildContentManagerStatsScreen,
+  buildDuplicatesReportScreen,
+  buildFailedJobsScreen,
+  buildPendingApprovalsScreen,
+  buildUnauthorizedContentManagerNotice,
+  ensureContentManagerSchema,
+  handleContentManagerCallback,
+  handleContentManagerChannelPost,
+  ingestTelegramAcademicMessage,
+  isDedicatedContentManagerMode,
+  isStrictPlatformOwner,
+  registerAuthorizedInputSource,
+} from './contentManager/index.js';
+
 const initializedWebhookStores = new WeakSet();
 let lastWorkerError = null;
 
@@ -113,6 +131,7 @@ async function ensureWorkerSchema(db) {
       // Ignore if test mock does not support full DDL batch
     }
   }
+  await ensureContentManagerSchema(db).catch(() => {});
   initializedWebhookStores.add(db);
 }
 
@@ -242,6 +261,7 @@ function clearPendingStates(userData) {
   userData.du_wizard_mode = null;
   userData.cs_waiting_secret_name = null;
   userData.cs_waiting_archive = false;
+  userData.cm_waiting_input_channel = false;
   clearPlatformWizardState(userData);
 }
 
@@ -297,9 +317,14 @@ async function dispatchTelegramUpdate(update, { env }) {
   const bot = telegramBot(env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN);
   if (!bot) throw new Error('telegram_bot_token_not_configured');
 
-  // Support direct channel posts in the Archive Channel (e.g. /connect_archive or forwarded/sent files, data, or links)
+  // Support direct channel posts in Input Channels and the Archive Channel
   const channelPost = update?.channel_post || update?.edited_channel_post;
   if (channelPost && channelPost.chat?.id) {
+    if (isDedicatedContentManagerMode(env)) {
+      await handleContentManagerChannelPost(update, { db: env.DB, bot, env });
+      return null;
+    }
+
     const postText = String(channelPost.text || channelPost.caption || '').trim();
     if (/^\/(connect_archive|link_archive)\b/i.test(postText)) {
       const chId = String(channelPost.chat.id);
@@ -316,7 +341,6 @@ async function dispatchTelegramUpdate(update, { env }) {
     }
 
     if (!update?.edited_channel_post) {
-      // 1. Check if the channel is waiting for a text reply (e.g., editing name or new section/subject name)
       const isMediaPost = Boolean(
         channelPost.document || channelPost.video || channelPost.photo || channelPost.audio || channelPost.voice,
       );
@@ -333,7 +357,6 @@ async function dispatchTelegramUpdate(update, { env }) {
         return null;
       }
 
-      // 2. Otherwise start the interactive Destination Picker Wizard for any file, forwarded post, or link posted in the channel
       const channelTarget =
         (await resolveWorkerArchiveChannelAsync(env.DB, env)) || String(channelPost.chat.id);
       const wiz = await startInteractiveUploadWizard({
@@ -423,17 +446,70 @@ async function dispatchTelegramUpdate(update, { env }) {
       if (gateResponse) return gateResponse;
 
       const command = String(ctx.text).trim().split(/\s+/, 1)[0].split('@', 1)[0].slice(1);
+      await ensureConfiguredAdmin(
+        ctx.db,
+        env.ADMIN_ID,
+        ctx.from?.id === Number(env.ADMIN_ID) ? ctx.from?.username : null,
+      ).catch(() => {});
+
+      if (command === 'connect_input' || command === 'link_input') {
+        if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
+          const denied = buildUnauthorizedContentManagerNotice();
+          return ctx.reply(denied.text, { parse_mode: 'HTML' });
+        }
+        const res = await registerAuthorizedInputSource(ctx.db, env, {
+          ownerId: ctx.from.id,
+          chatId: String(ctx.chatId),
+          chatTitle: ctx.message?.chat?.title || null,
+          chatType: ctx.message?.chat?.type || 'group',
+        });
+        return ctx.reply(res.text, { parse_mode: 'HTML' });
+      }
+
+      if (isDedicatedContentManagerMode(env) && !env.PLATFORM_OWNER_BOT_ONLY) {
+        if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
+          const denied = buildUnauthorizedContentManagerNotice();
+          return ctx.reply(denied.text, { reply_markup: denied.reply_markup, parse_mode: 'HTML' });
+        }
+        if (command === 'stats') {
+          const s = await buildContentManagerStatsScreen(ctx.db, ctx.from, env);
+          return ctx.reply(s.text, { reply_markup: s.reply_markup, parse_mode: 'HTML' });
+        }
+        if (command === 'approvals') {
+          const s = await buildPendingApprovalsScreen(ctx.db, ctx.from, env);
+          return ctx.reply(s.text, { reply_markup: s.reply_markup, parse_mode: 'HTML' });
+        }
+        if (command === 'failed') {
+          const s = await buildFailedJobsScreen(ctx.db, ctx.from, env);
+          return ctx.reply(s.text, { reply_markup: s.reply_markup, parse_mode: 'HTML' });
+        }
+        if (command === 'duplicates') {
+          const s = await buildDuplicatesReportScreen(ctx.db, ctx.from, env);
+          return ctx.reply(s.text, { reply_markup: s.reply_markup, parse_mode: 'HTML' });
+        }
+        if (command === 'logs') {
+          const s = await buildAuditLogsScreen(ctx.db, ctx.from, env);
+          return ctx.reply(s.text, { reply_markup: s.reply_markup, parse_mode: 'HTML' });
+        }
+        if (command === 'cancel') {
+          return ctx.reply('❌ تم إلغاء العملية الجارية.', {
+            reply_markup: { inline_keyboard: [[{ text: '🏠 لوحة التحكم', callback_data: 'cm_home' }]] },
+            parse_mode: 'HTML',
+          });
+        }
+        const cmHome = await buildContentManagerHome(ctx.db, ctx.from, env);
+        return ctx.reply(cmHome.text, { reply_markup: cmHome.reply_markup, parse_mode: 'HTML' });
+      }
+
       if (command === 'platform') {
         const hub = await buildPlatformOwnerHub(platformDb, ctx.from, env);
         return ctx.reply(hub.text, { reply_markup: hub.reply_markup, parse_mode: 'HTML' });
       }
       if (command === 'setup') {
-        await ensureConfiguredAdmin(ctx.db, env.ADMIN_ID, ctx.from.id === Number(env.ADMIN_ID) ? ctx.from.username : null).catch(() => {});
         const setupMenu = await buildCollegeSetupMenu(ctx.db, platformDb, ctx.from, env);
         return ctx.reply(setupMenu.text, { reply_markup: setupMenu.reply_markup, parse_mode: 'HTML' });
       }
       if (command === 'start') {
-        await ensureConfiguredAdmin(ctx.db, env.ADMIN_ID, ctx.from.id === Number(env.ADMIN_ID) ? ctx.from.username : null).catch(() => {});
         if (env.PLATFORM_OWNER_BOT_ONLY && isPlatformOwner(ctx.from?.id, env)) {
           const hub = await buildPlatformOwnerHub(platformDb, ctx.from, env);
           return ctx.reply(hub.text, { reply_markup: hub.reply_markup, parse_mode: 'HTML' });
@@ -450,7 +526,6 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.reply(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (command === 'admin') {
-        await ensureConfiguredAdmin(ctx.db, env.ADMIN_ID, ctx.from.id === Number(env.ADMIN_ID) ? ctx.from.username : null).catch(() => {});
         const menu = await buildWorkerAdmin(ctx.db, ctx.from, env);
         return ctx.reply(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
@@ -512,6 +587,34 @@ async function dispatchTelegramUpdate(update, { env }) {
       // Clear transient input flags on navigation unless selecting folder type
       if (!ctx.data.startsWith('admin_ftype:')) {
         clearPendingStates(ctx.userData);
+      }
+
+      if (ctx.data.startsWith('cm_')) {
+        return handleContentManagerCallback(ctx, bot, env);
+      }
+
+      if (isDedicatedContentManagerMode(env) && !env.PLATFORM_OWNER_BOT_ONLY) {
+        if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
+          await ctx.answer();
+          const denied = buildUnauthorizedContentManagerNotice();
+          return ctx.editMessageText(denied.text, { reply_markup: denied.reply_markup, parse_mode: 'HTML' });
+        }
+        if (ctx.data === 'home' || ctx.data === 'admin') {
+          const cmHome = await buildContentManagerHome(ctx.db, ctx.from, env);
+          await ctx.answer();
+          return ctx.editMessageText(cmHome.text, { reply_markup: cmHome.reply_markup, parse_mode: 'HTML' });
+        }
+        // Isolate and disable unrelated student/news/contribution/assistant features in Dedicated Content Manager Mode
+        const disabledPrefixes = [
+          'resources', 'library:', 'folder:', 'search', 'assistant', 'news',
+          'contributions', 'contribute', 'contrib_folder:', 'my_contributions',
+          'topics', 'topic:', 'contact', 'about', 'account', 'language', 'lang_set:', 'pf_',
+        ];
+        if (disabledPrefixes.some((p) => ctx.data === p || ctx.data.startsWith(p))) {
+          const cmHome = await buildContentManagerHome(ctx.db, ctx.from, env);
+          await ctx.answer();
+          return ctx.editMessageText(cmHome.text, { reply_markup: cmHome.reply_markup, parse_mode: 'HTML' });
+        }
       }
 
       if (ctx.data.startsWith('pf_')) {
@@ -1106,8 +1209,27 @@ async function dispatchTelegramUpdate(update, { env }) {
   };
 
   handlers.message = async (ctx) => {
+    if (isDedicatedContentManagerMode(env) && ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
+      await ingestTelegramAcademicMessage({
+        db: ctx.db,
+        bot,
+        env,
+        message: ctx.message,
+        updateId: update?.update_id ?? null,
+        notifyOwnerChatOnAutoInsert: false,
+      });
+      return null;
+    }
+
     const gateResponse = await enforceCollegeAccessAndMembership(ctx, false);
     if (gateResponse) return gateResponse;
+
+    if (isDedicatedContentManagerMode(env) && !env.PLATFORM_OWNER_BOT_ONLY) {
+      if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
+        const denied = buildUnauthorizedContentManagerNotice();
+        return ctx.reply(denied.text, { reply_markup: denied.reply_markup, parse_mode: 'HTML' });
+      }
+    }
 
     if (await handlePlatformOwnerText(ctx, bot, env, env.REQUEST_URL || null)) {
       return;
@@ -1118,23 +1240,47 @@ async function dispatchTelegramUpdate(update, { env }) {
 
     const isAdminCaller = await isWorkerAdminOrOwner(ctx.db, ctx.from?.id, env);
 
+    if (ctx.userData?.cm_waiting_input_channel && (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
+      ctx.userData.cm_waiting_input_channel = false;
+      const fwdChat =
+        ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.sender_chat;
+      const targetId = fwdChat?.id
+        ? String(fwdChat.id)
+        : fwdChat?.username
+          ? `@${fwdChat.username}`
+          : String(ctx.text || '').trim();
+      const res = await registerAuthorizedInputSource(ctx.db, env, {
+        ownerId: ctx.from.id,
+        chatId: targetId,
+        chatTitle: fwdChat?.title || null,
+        chatType: fwdChat?.type || 'channel',
+      });
+      const menu = await buildChannelsConfigScreen(ctx.db, ctx.from, env);
+      return ctx.reply(`${res.text}\n\n${menu.text}`, {
+        reply_markup: menu.reply_markup,
+        parse_mode: 'HTML',
+      });
+    }
+
     if (isAdminCaller && (await hasActiveDualUploadTextPrompt(ctx.db, ctx.chatId, ctx.userData))) {
       return handleDualUploadNewFolderText(ctx, ctx.text, bot, env);
     }
-    if (ctx.userData?.ai_chat) {
-      ctx.userData.ai_chat = false;
-      const result = await answerWorkerAi(ctx.db, ctx.from, ctx.text, env);
-      return ctx.reply(result.text, { parse_mode: 'HTML' });
-    }
-    if (ctx.userData?.library_search) {
-      ctx.userData.library_search = false;
-      const result = await findWorkerResources(ctx.db, ctx.from, ctx.text);
-      return ctx.reply(result.text, { reply_markup: result.reply_markup, parse_mode: 'HTML' });
-    }
-    if (ctx.userData?.contact_message) {
-      ctx.userData.contact_message = false;
-      const result = await submitWorkerContactMessage(ctx.db, ctx.from, ctx.text);
-      return ctx.reply(result.text, { reply_markup: result.reply_markup, parse_mode: 'HTML' });
+    if (!isDedicatedContentManagerMode(env)) {
+      if (ctx.userData?.ai_chat) {
+        ctx.userData.ai_chat = false;
+        const result = await answerWorkerAi(ctx.db, ctx.from, ctx.text, env);
+        return ctx.reply(result.text, { parse_mode: 'HTML' });
+      }
+      if (ctx.userData?.library_search) {
+        ctx.userData.library_search = false;
+        const result = await findWorkerResources(ctx.db, ctx.from, ctx.text);
+        return ctx.reply(result.text, { reply_markup: result.reply_markup, parse_mode: 'HTML' });
+      }
+      if (ctx.userData?.contact_message) {
+        ctx.userData.contact_message = false;
+        const result = await submitWorkerContactMessage(ctx.db, ctx.from, ctx.text);
+        return ctx.reply(result.text, { reply_markup: result.reply_markup, parse_mode: 'HTML' });
+      }
     }
 
     if (isAdminCaller) {
@@ -1203,7 +1349,30 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.reply(res.text, { reply_markup: res.reply_markup, parse_mode: 'HTML' });
       }
 
-      // Direct-forward or link upload to Bot + Archive Channel (Owner & Admins only)
+      if (isDedicatedContentManagerMode(env)) {
+        const ing = await ingestTelegramAcademicMessage({
+          db: ctx.db,
+          bot,
+          env,
+          message: ctx.message,
+          updateId: update?.update_id ?? null,
+          notifyOwnerChatOnAutoInsert: true,
+        });
+        if (ing?.status === 'batch_context_updated') {
+          return ctx.reply(
+            `📌 <b>تم ضبط السياق الأكاديمي للدفعة الحالية:</b>\n<code>${String(ing.contextText || '')}</code>\n\nأرسل أو وجّه ملفات الدفعة الآن ليتم تصنيفها وإدراجها تلقائياً وفق هذا التسلسل.`,
+            { parse_mode: 'HTML' },
+          );
+        }
+        if (ing?.status === 'duplicate') {
+          return ctx.reply(`♻️ <b>تم تخطي مورد مكرر:</b> <code>${String(ing.existingTitle || '')}</code>`, {
+            parse_mode: 'HTML',
+          });
+        }
+        return null;
+      }
+
+      // Direct-forward or link upload to Bot + Archive Channel (Legacy Wizard Mode)
       if (isForwardedMessage(ctx.message) || extractFirstUrlFromMessage(ctx.message)) {
         const channelTarget = await resolveWorkerArchiveChannelAsync(ctx.db, env);
         const wiz = await startInteractiveUploadWizard({
@@ -1234,16 +1403,55 @@ async function dispatchTelegramUpdate(update, { env }) {
 
   handlers.media = async (ctx) => {
     if (ctx.message?.is_automatic_forward) return null;
+
+    if (isDedicatedContentManagerMode(env) && ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
+      await ingestTelegramAcademicMessage({
+        db: ctx.db,
+        bot,
+        env,
+        message: ctx.message,
+        updateId: update?.update_id ?? null,
+        notifyOwnerChatOnAutoInsert: false,
+      });
+      return null;
+    }
+
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') return null;
 
     const gateResponse = await enforceCollegeAccessAndMembership(ctx, false);
     if (gateResponse) return gateResponse;
 
+    if (isDedicatedContentManagerMode(env) && !env.PLATFORM_OWNER_BOT_ONLY) {
+      if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
+        const denied = buildUnauthorizedContentManagerNotice();
+        return ctx.reply(denied.text, { reply_markup: denied.reply_markup, parse_mode: 'HTML' });
+      }
+    }
+
     if (ctx.userData?.cs_waiting_archive) {
       if (await handleCollegeSetupText(ctx, bot, env)) return;
     }
 
-    if (ctx.userData?.contribution_folder) {
+    if (ctx.userData?.cm_waiting_input_channel && (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
+      ctx.userData.cm_waiting_input_channel = false;
+      const fwdChat =
+        ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.sender_chat;
+      if (fwdChat?.id || fwdChat?.username) {
+        const res = await registerAuthorizedInputSource(ctx.db, env, {
+          ownerId: ctx.from.id,
+          chatId: fwdChat.id ? String(fwdChat.id) : `@${fwdChat.username}`,
+          chatTitle: fwdChat.title || null,
+          chatType: fwdChat.type || 'channel',
+        });
+        const menu = await buildChannelsConfigScreen(ctx.db, ctx.from, env);
+        return ctx.reply(`${res.text}\n\n${menu.text}`, {
+          reply_markup: menu.reply_markup,
+          parse_mode: 'HTML',
+        });
+      }
+    }
+
+    if (!isDedicatedContentManagerMode(env) && ctx.userData?.contribution_folder) {
       const result = await handleWorkerContributionMedia(ctx.db, ctx.from, ctx.message, ctx.userData.contribution_folder);
       ctx.userData.contribution_folder = null;
       return ctx.reply(result.text, { parse_mode: 'HTML' });
@@ -1265,6 +1473,23 @@ async function dispatchTelegramUpdate(update, { env }) {
         const fid = Number(ctx.userData.admin_upload_folder);
         const result = await uploadWorkerAdminMedia(ctx.db, ctx.from, ctx.message, fid, bot, env);
         return ctx.reply(result.text, { reply_markup: result.reply_markup, parse_mode: 'HTML' });
+      }
+
+      if (isDedicatedContentManagerMode(env)) {
+        const ing = await ingestTelegramAcademicMessage({
+          db: ctx.db,
+          bot,
+          env,
+          message: ctx.message,
+          updateId: update?.update_id ?? null,
+          notifyOwnerChatOnAutoInsert: true,
+        });
+        if (ing?.status === 'duplicate') {
+          return ctx.reply(`♻️ <b>تم تخطي ملف مكرر:</b> <code>${String(ing.existingTitle || '')}</code>`, {
+            parse_mode: 'HTML',
+          });
+        }
+        return null;
       }
 
       const channelTarget = await resolveWorkerArchiveChannelAsync(ctx.db, env);

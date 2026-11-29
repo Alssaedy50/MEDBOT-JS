@@ -543,11 +543,29 @@ function encodeArchiveMeta(obj) {
   }
 }
 
-export function decodeArchiveMeta(text) {
-  const match = String(text || '').match(/MEDBOT_META:([A-Za-z0-9_-]+)/);
-  if (!match) return null;
+export function decodeArchiveMeta(text, message = null) {
+  let token = null;
+  const match =
+    String(text || '').match(/MEDBOT_META:([A-Za-z0-9_-]+)/) ||
+    String(text || '').match(/medbot_meta\/([A-Za-z0-9_-]+)/);
+  if (match) {
+    token = match[1];
+  } else if (message && typeof message === 'object') {
+    const entities = [
+      ...(Array.isArray(message.caption_entities) ? message.caption_entities : []),
+      ...(Array.isArray(message.entities) ? message.entities : []),
+    ];
+    for (const ent of entities) {
+      const urlMatch = String(ent?.url || '').match(/medbot_meta\/([A-Za-z0-9_-]+)/);
+      if (urlMatch) {
+        token = urlMatch[1];
+        break;
+      }
+    }
+  }
+  if (!token) return null;
   try {
-    const b64 = match[1].replace(/-/g, '+').replace(/_/g, '/');
+    const b64 = token.replace(/-/g, '+').replace(/_/g, '/');
     const binary = globalThis.atob(b64);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -575,11 +593,14 @@ export function buildStructuredArchiveCaption({
   contributorName,
   contributorId,
   createdAt,
+  originalFilename = null,
 }) {
   const h = analyzeAcademicHierarchy(chain);
   const sourceLabel = sourceType === 'contribution'
     ? `🌟 مساهمة طالب: ${contributorName || 'طالب'}${contributorId ? ` (#${contributorId})` : ''}`
-    : `🛡 رفع إداري: ${contributorName || 'إدارة المنصة'}${contributorId ? ` (#${contributorId})` : ''}`;
+    : sourceType === 'ai_auto'
+      ? '🤖 تصنيف وإدراج ذكي تلقائي'
+      : `🛡 رفع إداري: ${contributorName || 'إدارة المنصة'}${contributorId ? ` (#${contributorId})` : ''}`;
   const dateLabel = String(createdAt || new Date().toISOString()).slice(0, 16).replace('T', ' ');
   const tags = Array.from(new Set([
     toHashtag(h.level),
@@ -592,33 +613,34 @@ export function buildStructuredArchiveCaption({
   const metaToken = encodeArchiveMeta({
     c: chain.map((f) => [f.name, f.node_type || 'general']),
     t: String(title || '').slice(0, 120),
+    f: originalFilename ? String(originalFilename).slice(0, 100) : undefined,
     y: String(fileType || 'doc'),
     s: String(sourceType || 'direct'),
     u: contributorId || null,
     n: contributorName ? String(contributorName).slice(0, 40) : null,
   });
 
-  const lines = [
-    '🗄 <b>أرشيف موارد منصة MEDBOT</b>',
-    '━━━━━━━━━━━━━━━━━━',
-    `📄 <b>اسم المورد:</b> ${esc(String(title || '').slice(0, 140))}`,
-    `🗂 <b>نوع الداتا:</b> ${esc(fileTypeLabel(fileType))}`,
-    '',
-    `🎓 <b>المستوى الدراسي:</b> ${esc(h.level)}`,
-    `📅 <b>الفصل الدراسي (الترم):</b> ${esc(h.term)}`,
-    `🧩 <b>البلوك / الموديول:</b> ${esc(h.block)}`,
-    `📚 <b>المادة الدراسية:</b> ${esc(h.subject)}`,
-    `📂 <b>القسم:</b> ${esc(h.section)}`,
-    `🧭 <b>المسار الكامل:</b> ${esc(h.fullPath)}`,
-    '',
-    `👤 <b>المشارك / المصدر:</b> ${esc(sourceLabel)}`,
-    `🕒 <b>تاريخ الحفظ:</b> <code>${esc(dateLabel)}</code> | 🆔 <code>#${id || 0}</code> (قسم <code>#${folderId || 0}</code>)`,
-  ];
-  if (tags) lines.push(`🏷 ${esc(tags)}`);
-  if (metaToken && lines.join('\n').length + metaToken.length < 960) {
-    lines.push(`🔖 <code>MEDBOT_META:${metaToken}</code>`);
-  }
-  return lines.join('\n').slice(0, 1000);
+  const cleanTitle = esc(String(title || '').slice(0, 140));
+
+  const detailLines = [
+    `🧭 المسار: ${esc(h.fullPath)}`,
+    `🎓 المستوى الدراسي: ${esc(h.level)}`,
+    `📅 الفصل الدراسي (الترم): ${esc(h.term)}`,
+    `🧩 البلوك / الموديول: ${esc(h.block)}`,
+    `📚 المادة الدراسية: ${esc(h.subject)}`,
+    `📂 القسم: ${esc(h.section)}`,
+    `🗂 نوع الداتا: ${esc(fileTypeLabel(fileType))}`,
+    originalFilename ? `📎 الملف الأصلي: ${esc(String(originalFilename).slice(0, 90))}` : '',
+    `👤 المصدر: ${esc(sourceLabel)}`,
+    `🕒 ${esc(dateLabel)} | #${id || 0} (قسم #${folderId || 0})`,
+    tags ? `🏷 ${esc(tags)}` : '',
+  ].filter(Boolean);
+
+  const metaLine = metaToken ? `\n🔖 <code>MEDBOT_META:${metaToken}</code>` : '';
+  const maxDetailsLen = Math.max(120, 960 - cleanTitle.length - metaLine.length);
+  const detailsBody = detailLines.join('\n').slice(0, maxDetailsLen);
+
+  return `📄 <b>${cleanTitle}</b>\n<blockquote expandable>${detailsBody}${metaLine}</blockquote>`;
 }
 
 async function publishSectionHeaderToArchive(db, bot, channel, folderId, chain) {
@@ -672,7 +694,7 @@ export async function publishResourceToWorkerArchive(
   bot,
   env,
   contentId,
-  { skipAutoBackup = true, includeSectionHeader = false } = {},
+  { skipAutoBackup = true, includeSectionHeader = false, originalFilename = null } = {},
 ) {
   const channel = await resolveWorkerArchiveChannelAsync(db, env);
   if (!channel || !bot) return { ok: false, reason: 'not_configured' };
@@ -681,18 +703,19 @@ export async function publishResourceToWorkerArchive(
   const [id, folderId, title, fileId, fileType] = snap;
   const fingerprint = `${fileType}:${fileId}:${title}`.slice(0, 240);
   const dualFp = `dual:${fileId}:${title}`.slice(0, 240);
+  const fileOnlyFp = `file:${fileId}`.slice(0, 240);
 
   const existing = await get(
     db,
-    "SELECT status, channel_message_id FROM archive_sync WHERE status='published' AND (content_fingerprint = ? OR content_fingerprint = ? OR content_ids = ?) LIMIT 1",
-    [fingerprint, dualFp, String(id)],
+    "SELECT status, channel_message_id FROM archive_sync WHERE status='published' AND (content_fingerprint = ? OR content_fingerprint = ? OR content_fingerprint = ? OR content_ids = ?) LIMIT 1",
+    [fingerprint, dualFp, fileOnlyFp, String(id)],
   ).catch(() => null);
   if (existing) return { ok: true, skipped: true, message_id: existing[1] ?? null };
 
   const chain = await getFolderHierarchyChain(db, folderId);
   const detailsRow = await get(
     db,
-    'SELECT c.source_type, c.source_contribution_id, c.created_by, c.created_at, u.full_name, u.username, ct.user_name, ct.user_id FROM content c LEFT JOIN users u ON u.user_id = c.created_by LEFT JOIN contributions ct ON ct.id = c.source_contribution_id WHERE c.id = ?',
+    'SELECT c.source_type, c.source_contribution_id, c.created_by, c.created_at, u.full_name, u.username, ct.user_name, ct.user_id, c.description FROM content c LEFT JOIN users u ON u.user_id = c.created_by LEFT JOIN contributions ct ON ct.id = c.source_contribution_id WHERE c.id = ?',
     [Number(id)],
   ).catch(() => null);
 
@@ -715,10 +738,12 @@ export async function publishResourceToWorkerArchive(
     contributorName,
     contributorId,
     createdAt,
+    originalFilename,
   });
 
   const target = /^-\d+$/.test(channel) ? Number(channel) : channel;
   const kind = String(fileType || 'doc').toLowerCase();
+  const isTextOrLink = kind === 'text' || kind === 'link';
   const primary = kind === 'photo' || kind === 'image'
     ? 'sendPhoto'
     : kind === 'video'
@@ -733,18 +758,23 @@ export async function publishResourceToWorkerArchive(
   try {
     let sent = null;
     let lastErr = null;
-    for (const method of order) {
-      try {
-        sent = await bot[method](target, fileId, { caption, parse_mode: 'HTML' });
-        break;
-      } catch (e) {
-        lastErr = e;
+    if (isTextOrLink && typeof bot.sendMessage === 'function') {
+      sent = await bot.sendMessage(target, `${String(fileId)}\n\n${caption}`, { parse_mode: 'HTML' });
+    } else {
+      for (const method of order) {
+        try {
+          sent = await bot[method](target, fileId, { caption, parse_mode: 'HTML' });
+          break;
+        } catch (e) {
+          lastErr = e;
+        }
       }
     }
     if (!sent && lastErr) throw lastErr;
 
     markChannelPostPublished(fingerprint, sent?.message_id ?? null);
     markChannelPostPublished(dualFp, sent?.message_id ?? null);
+    markChannelPostPublished(fileOnlyFp, sent?.message_id ?? null);
 
     await run(
       db,
@@ -752,6 +782,14 @@ export async function publishResourceToWorkerArchive(
        VALUES ('content', ?, ?, ?, ?, ?, 'published', 1, CURRENT_TIMESTAMP)
        ON CONFLICT(content_fingerprint) DO UPDATE SET status='published', channel_id=excluded.channel_id, channel_message_id=excluded.channel_message_id, error=NULL, updated_at=CURRENT_TIMESTAMP, published_at=CURRENT_TIMESTAMP`,
       [fingerprint, folderId, String(id), String(channel), sent?.message_id ?? null],
+    ).catch(() => {});
+
+    await run(
+      db,
+      `INSERT INTO archive_sync (object_type, content_fingerprint, folder_id, content_ids, channel_id, channel_message_id, status, attempts, published_at)
+       VALUES ('content', ?, ?, ?, ?, ?, 'published', 1, CURRENT_TIMESTAMP)
+       ON CONFLICT(content_fingerprint) DO UPDATE SET status='published', channel_id=excluded.channel_id, channel_message_id=excluded.channel_message_id, error=NULL, updated_at=CURRENT_TIMESTAMP, published_at=CURRENT_TIMESTAMP`,
+      [fileOnlyFp, folderId, String(id), String(channel), sent?.message_id ?? null],
     ).catch(() => {});
 
     if (!skipAutoBackup) {
@@ -1005,8 +1043,8 @@ export async function restoreWorkerBackupPayload(db, payload) {
   return { ok: true, foldersRestored, contentRestored, topicsRestored, settingsRestored };
 }
 
-function parseCaptionHierarchyAndTitle(captionText, fallbackTitle) {
-  const meta = decodeArchiveMeta(captionText);
+function parseCaptionHierarchyAndTitle(captionText, fallbackTitle, message = null) {
+  const meta = decodeArchiveMeta(captionText, message);
   if (meta && Array.isArray(meta.c) && meta.c.length > 0) {
     return {
       chain: meta.c.map((item) => [String(item[0] || '').trim(), String(item[1] || 'general').trim()]),
@@ -1219,7 +1257,7 @@ export async function importWorkerArchiveInput(db, user, message, bot = null) {
   }
 
   const caption = String(message?.caption || message?.text || '');
-  const parsed = parseCaptionHierarchyAndTitle(caption, fallbackTitle);
+  const parsed = parseCaptionHierarchyAndTitle(caption, fallbackTitle, message);
   const folderId = await ensureFolderChainInD1(db, parsed.chain);
   const pathStr = parsed.chain.map((c) => c[0]).join(' / ');
 

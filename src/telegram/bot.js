@@ -59,6 +59,7 @@ import {
   handlePlatformOwnerText,
   verifyUserPlatformMembership,
 } from '../platform/index.js';
+import { handleContentManagerCallback } from '../contentManager/index.js';
 
 function getSqliteD1Adapter() {
   return {
@@ -176,6 +177,7 @@ export function registerHandlers() {
   registerRoute({ name: 'about', prefixes: ['about'], handler: aboutRoute });
   registerRoute({ name: 'backup', prefixes: ['backup_menu', 'backup_chat', 'backup_channel'], handler: backupRoute });
   registerRoute({ name: 'dualUpload', prefixes: ['du_'], handler: dualUploadCallbackRoute });
+  registerRoute({ name: 'contentManager', prefixes: ['cm_'], handler: contentManagerCallbackRoute });
   registerRoute({ name: 'collegeSetup', prefixes: COLLEGE_SETUP_PREFIXES, handler: collegeSetupCallbackRoute });
   registerRoute({ name: 'platformOwner', prefixes: PLATFORM_OWNER_PREFIXES, handler: platformOwnerCallbackRoute });
   registerRoute({ name: 'platformMembership', prefixes: ['verify_platform_sub'], handler: platformMembershipCallbackRoute });
@@ -361,6 +363,15 @@ async function handleDualUploadWizardText(ctx) {
   });
   await handleDualUploadNewFolderText(wrappedCtx, text, ctx.bot, process.env);
   return true;
+}
+
+async function contentManagerCallbackRoute(ctx) {
+  const d1Adapter = getSqliteD1Adapter();
+  const wrappedCtx = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, {
+    db: d1Adapter,
+    chatId: ctx.chatId ?? ctx.from?.id,
+  });
+  await handleContentManagerCallback(wrappedCtx, ctx.bot, process.env);
 }
 
 async function collegeSetupCallbackRoute(ctx) {

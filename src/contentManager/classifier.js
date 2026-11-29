@@ -1,0 +1,921 @@
+/**
+ * Dedicated AI Content Management System — Bilingual Academic Classifier.
+ *
+ * Classifies incoming Telegram academic files/messages against the authoritative
+ * database hierarchy using:
+ *   1. Filename, extension, MIME type, caption, forward origin, and batch context.
+ *   2. Bilingual (Arabic & English) academic taxonomy and hierarchy tree scorer.
+ *   3. Multi-provider AI classification (Gemini, Groq, OpenRouter) via the
+ *      existing provider infrastructure (`src/ai/providers.js`).
+ *   4. Selective document content inspection ONLY when filename/caption metadata
+ *      is insufficient to reach confident classification.
+ *
+ * SECURITY: Read-only access to `folders`. Never creates or modifies folders.
+ */
+
+import { all } from '../db/d1/core.js';
+import {
+  aiRegistryEnsure,
+  aiRegistryGetHealthy,
+  aiRegistryMarkFailure,
+  aiRegistryMarkSuccess,
+  aiUsageRecord,
+} from '../db/d1/aiRegistry.js';
+import {
+  classifyError,
+  discoverGeminiModels,
+  discoverGroqModels,
+  discoverOpenrouterModels,
+  isModelSuitableForMedbot,
+  request as callAiProvider,
+} from '../ai/providers.js';
+import { getCollegeSecretsMap } from '../platform/registry.js';
+import { normalizeAcademicToken } from './schema.js';
+
+export const AUTO_INSERT_CONFIDENCE_THRESHOLD = 0.75;
+
+/**
+ * Bilingual dictionary mapping canonical academic concepts to Arabic/English synonyms.
+ */
+export const BILINGUAL_ACADEMIC_LEXICON = {
+  levels: [
+    { canonical: 'السنة الأولى', nodeType: 'year', terms: ['السنة الاولى', 'سنة اولى', 'المستوى الاول', 'مستوى اول', 'اولى طب', 'year 1', '1st year', 'first year', 'level 1', 'y1', 'l1'] },
+    { canonical: 'السنة الثانية', nodeType: 'year', terms: ['السنة الثانية', 'سنة ثانية', 'المستوى الثاني', 'مستوى ثاني', 'ثانية طب', 'year 2', '2nd year', 'second year', 'level 2', 'y2', 'l2'] },
+    { canonical: 'السنة الثالثة', nodeType: 'year', terms: ['السنة الثالثة', 'سنة ثالثة', 'المستوى الثالث', 'مستوى ثالث', 'ثالثة طب', 'year 3', '3rd year', 'third year', 'level 3', 'y3', 'l3'] },
+    { canonical: 'السنة الرابعة', nodeType: 'year', terms: ['السنة الرابعة', 'سنة رابعة', 'المستوى الرابع', 'مستوى رابع', 'رابعة طب', 'year 4', '4th year', 'fourth year', 'level 4', 'y4', 'l4'] },
+    { canonical: 'السنة الخامسة', nodeType: 'year', terms: ['السنة الخامسة', 'سنة خامسة', 'المستوى الخامس', 'مستوى خامس', 'خامسة طب', 'year 5', '5th year', 'fifth year', 'level 5', 'y5', 'l5'] },
+    { canonical: 'السنة السادسة', nodeType: 'year', terms: ['السنة السادسة', 'سنة سادسة', 'المستوى السادس', 'مستوى سادس', 'سادسة طب', 'امتياز', 'year 6', '6th year', 'sixth year', 'level 6', 'internship', 'y6', 'l6'] },
+  ],
+  terms: [
+    { canonical: 'الفصل الأول', nodeType: 'term', terms: ['الفصل الاول', 'الترم الاول', 'ترم اول', 'فصل اول', 'سيميستر 1', 'semester 1', 'term 1', '1st semester', 'first semester', 'first term', 'sem 1'] },
+    { canonical: 'الفصل الثاني', nodeType: 'term', terms: ['الفصل الثاني', 'الترم الثاني', 'ترم ثاني', 'فصل ثاني', 'سيميستر 2', 'semester 2', 'term 2', '2nd semester', 'second semester', 'second term', 'sem 2'] },
+  ],
+  blocks: [
+    { canonical: 'بلوك القلب والأوعية الدموية (CVS)', nodeType: 'block', terms: ['القلب والاوعية', 'بلوك القلب', 'جهاز القلب', 'cardiovascular', 'cvs', 'cardio', 'cardiology block', 'heart block'] },
+    { canonical: 'بلوك الجهاز التنفسي (Respiratory)', nodeType: 'block', terms: ['الجهاز التنفسي', 'بلوك التنفسي', 'تنفسي', 'respiratory', 'resp', 'pulmonary', 'chest'] },
+    { canonical: 'بلوك الجهاز الهضمي (GIT)', nodeType: 'block', terms: ['الجهاز الهضمي', 'بلوك الهضمي', 'هضمي', 'gastrointestinal', 'git', 'gastro', 'digestive'] },
+    { canonical: 'بلوك الجهاز العصبي (CNS)', nodeType: 'block', terms: ['الجهاز العصبي', 'بلوك العصبي', 'اعصاب', 'عصبي', 'cns', 'neuroscience', 'neurology', 'neuro', 'nervous system'] },
+    { canonical: 'بلوك الكلى والمسالك (Renal)', nodeType: 'block', terms: ['الجهاز البولي', 'بلوك الكلى', 'كلى ومسالك', 'renal', 'urology', 'urinary', 'nephrology'] },
+    { canonical: 'بلوك الغدد الصماء (Endocrine)', nodeType: 'block', terms: ['الغدد الصماء', 'بلوك الغدد', 'غدد', 'endocrine', 'endocrinology', 'metabolism'] },
+    { canonical: 'بلوك الجهاز العضلي الهيكلي (MSK)', nodeType: 'block', terms: ['العضلي الهيكلي', 'بلوك العضلي', 'عظام وعضلات', 'musculoskeletal', 'msk', 'locomotor'] },
+    { canonical: 'بلوك الدم والمناعة (Hematology)', nodeType: 'block', terms: ['بلوك الدم', 'الدم والمناعة', 'دم ومناعة', 'hematology', 'heme', 'blood', 'immunology block'] },
+    { canonical: 'بلوك التناسلية (Reproductive)', nodeType: 'block', terms: ['الجهاز التناسلي', 'بلوك التناسلي', 'تناسلي', 'reproductive', 'repro', 'genitourinary'] },
+    { canonical: 'العلوم الأساسية (Foundation)', nodeType: 'block', terms: ['العلوم الاساسية', 'بلوك الاساسيات', 'مقدمة', 'foundation', 'basic sciences', 'introductory'] },
+  ],
+  subjects: [
+    { canonical: 'التشريح (Anatomy)', nodeType: 'subject', terms: ['تشريح', 'التشريح', 'علم التشريح', 'anatomy', 'gross anatomy', 'neuroanatomy', 'anat'] },
+    { canonical: 'علم وظائف الأعضاء (Physiology)', nodeType: 'subject', terms: ['فسيولوجي', 'الفسيولوجي', 'فسيولوجيا', 'وظائف الاعضاء', 'physiology', 'physio'] },
+    { canonical: 'علم الأمراض (Pathology)', nodeType: 'subject', terms: ['باثولوجي', 'الباثولوجي', 'علم الامراض', 'امراض', 'pathology', 'patho', 'histopathology'] },
+    { canonical: 'علم الأدوية (Pharmacology)', nodeType: 'subject', terms: ['فارما', 'الفارما', 'فارماكولوجي', 'علم الادوية', 'ادوية', 'pharmacology', 'pharma', 'pharm'] },
+    { canonical: 'الأحياء الدقيقة (Microbiology)', nodeType: 'subject', terms: ['ميكرو', 'الميكرو', 'ميكروبيولوجي', 'احياء دقيقة', 'بكتيريا', 'فيروسات', 'microbiology', 'micro', 'bacteriology', 'virology'] },
+    { canonical: 'الطفيليات (Parasitology)', nodeType: 'subject', terms: ['بارا', 'البارا', 'طفيليات', 'علم الطفيليات', 'parasitology', 'parasito', 'parasites'] },
+    { canonical: 'الكيمياء الحيوية (Biochemistry)', nodeType: 'subject', terms: ['بايو', 'كيمياء حيوية', 'الكيمياء الحيوية', 'بيوكيمستري', 'biochemistry', 'biochem'] },
+    { canonical: 'علم الأنسجة (Histology)', nodeType: 'subject', terms: ['هستولوجي', 'الهستولوجي', 'علم الانسجة', 'انسجة', 'histology', 'histo'] },
+    { canonical: 'علم الأجنة (Embryology)', nodeType: 'subject', terms: ['امبريولوجي', 'علم الاجنة', 'اجنة', 'embryology', 'embryo'] },
+    { canonical: 'المناعة (Immunology)', nodeType: 'subject', terms: ['مناعة', 'علم المناعة', 'المناعة', 'immunology', 'immuno'] },
+    { canonical: 'الباطنة (Internal Medicine)', nodeType: 'subject', terms: ['باطنة', 'الباطنة', 'طب باطني', 'امراض باطنة', 'internal medicine', 'medicine', 'im'] },
+    { canonical: 'الجراحة (Surgery)', nodeType: 'subject', terms: ['جراحة', 'الجراحة', 'جراحة عامة', 'surgery', 'general surgery', 'surg'] },
+    { canonical: 'طب الأطفال (Pediatrics)', nodeType: 'subject', terms: ['اطفال', 'الاطفال', 'طب الاطفال', 'pediatrics', 'paediatrics', 'peds'] },
+    { canonical: 'النساء والتوليد (OBGYN)', nodeType: 'subject', terms: ['نساء وتوليد', 'توليد', 'النساء والولادة', 'نساء', 'obstetrics', 'gynecology', 'obgyn', 'obs'] },
+    { canonical: 'طب المجتمع (Community Medicine)', nodeType: 'subject', terms: ['طب مجتمع', 'صحة عامة', 'وبائيات', 'احصاء حيوي', 'community medicine', 'public health', 'epidemiology', 'biostatistics'] },
+    { canonical: 'الطب الشرعي والسموم (Forensic & Toxicology)', nodeType: 'subject', terms: ['طب شرعي', 'سموم', 'الطب الشرعي', 'forensic', 'toxicology', 'forensic medicine'] },
+    { canonical: 'الأشعة (Radiology)', nodeType: 'subject', terms: ['اشعة', 'الاشعة', 'تصوير طبي', 'radiology', 'imaging', 'xray'] },
+    { canonical: 'العيون (Ophthalmology)', nodeType: 'subject', terms: ['عيون', 'طب العيون', 'العيون', 'ophthalmology', 'ophtha', 'eye'] },
+    { canonical: 'الأنف والأذن والحنجرة (ENT)', nodeType: 'subject', terms: ['انف واذن', 'انف واذن وحنجرة', 'ent', 'otolaryngology'] },
+    { canonical: 'الجلدية (Dermatology)', nodeType: 'subject', terms: ['جلدية', 'الجلدية', 'امراض جلدية', 'dermatology', 'derma'] },
+    { canonical: 'الطب النفسي (Psychiatry)', nodeType: 'subject', terms: ['نفسية', 'الطب النفسي', 'طب نفسي', 'psychiatry', 'psych'] },
+    { canonical: 'العظام (Orthopedics)', nodeType: 'subject', terms: ['عظام', 'جراحة العظام', 'orthopedics', 'ortho'] },
+  ],
+  sections: [
+    { canonical: 'محاضرات', nodeType: 'document', terms: ['محاضره', 'محاضرة', 'محاضرات', 'سلايدات', 'سلايد', 'بوربوينت', 'عروض', 'lecture', 'lectures', 'lec', 'slides', 'ppt', 'presentation'] },
+    { canonical: 'عملي', nodeType: 'document', terms: ['عملي', 'معمل', 'مختبر', 'سيميوليشن', 'سريري', 'لاب', 'practical', 'lab', 'laboratory', 'clinical', 'osce', 'ospe'] },
+    { canonical: 'ملخصات', nodeType: 'summaries', terms: ['ملخص', 'ملخصات', 'تحديد', 'تحديدات', 'مراجعة', 'شيت', 'شيتات', 'دفتر', 'summary', 'summaries', 'notes', 'review', 'handout', 'sheet'] },
+    { canonical: 'بنوك أسئلة واختبارات', nodeType: 'mcq', terms: ['اسئلة', 'بنك اسئلة', 'بنوك', 'امتحان', 'امتحانات', 'اختبار', 'اختبارات', 'تجميعات', 'كويز', 'mcq', 'mcqs', 'quiz', 'exam', 'exams', 'past papers', 'questions', 'qbank'] },
+    { canonical: 'مراجع وكتب', nodeType: 'books', terms: ['كتاب', 'كتب', 'مرجع', 'مراجع', 'اطلس', 'book', 'books', 'textbook', 'reference', 'atlas'] },
+    { canonical: 'تسجيلات صوتية', nodeType: 'audio', terms: ['تسجيل', 'تسجيلات', 'صوت', 'صوتيات', 'ريكورد', 'audio', 'recording', 'recordings', 'voice', 'podcast'] },
+    { canonical: 'فيديوهات', nodeType: 'video', terms: ['فيديو', 'فيديوهات', 'شرح فيديو', 'مرئي', 'video', 'videos', 'watch', 'mp4'] },
+    { canonical: 'صور وفلاشات', nodeType: 'photo', terms: ['صورة', 'صور', 'انفوجرافيك', 'مخطط', 'image', 'images', 'photo', 'diagram', 'figure'] },
+  ],
+};
+
+/**
+ * Extract normalized file details from a Telegram message or channel_post.
+ */
+export function extractTelegramResourceDescriptor(message) {
+  if (!message || typeof message !== 'object') return null;
+
+  const caption = String(message.caption || '').trim();
+  const text = String(message.text || '').trim();
+  const forwardChatTitle =
+    message.forward_from_chat?.title ||
+    message.forward_origin?.chat?.title ||
+    message.sender_chat?.title ||
+    '';
+
+  if (message.document) {
+    const doc = message.document;
+    const fileName = String(doc.file_name || 'document').trim();
+    const mime = String(doc.mime_type || '').toLowerCase();
+    const detectedType = detectFileTypeFromNameAndMime(fileName, mime, 'doc');
+    return {
+      fileId: doc.file_id,
+      fileUniqueId: doc.file_unique_id || null,
+      originalFilename: fileName,
+      detectedType,
+      telegramStorageType: 'doc',
+      mimeType: mime || null,
+      fileSize: Number(doc.file_size || 0) || null,
+      caption,
+      text: '',
+      forwardChatTitle,
+      mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
+    };
+  }
+
+  if (Array.isArray(message.photo) && message.photo.length > 0) {
+    const best = message.photo[message.photo.length - 1];
+    return {
+      fileId: best.file_id,
+      fileUniqueId: best.file_unique_id || null,
+      originalFilename: caption ? `${caption.slice(0, 60)}.jpg` : `photo_${message.message_id || Date.now()}.jpg`,
+      detectedType: 'photo',
+      telegramStorageType: 'photo',
+      mimeType: 'image/jpeg',
+      fileSize: Number(best.file_size || 0) || null,
+      caption,
+      text: '',
+      forwardChatTitle,
+      mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
+    };
+  }
+
+  if (message.video || message.video_note) {
+    const vid = message.video || message.video_note;
+    const fileName = String(vid.file_name || (caption ? `${caption.slice(0, 60)}.mp4` : `video_${message.message_id || Date.now()}.mp4`)).trim();
+    return {
+      fileId: vid.file_id,
+      fileUniqueId: vid.file_unique_id || null,
+      originalFilename: fileName,
+      detectedType: 'video',
+      telegramStorageType: 'video',
+      mimeType: String(vid.mime_type || 'video/mp4').toLowerCase(),
+      fileSize: Number(vid.file_size || 0) || null,
+      caption,
+      text: '',
+      forwardChatTitle,
+      mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
+    };
+  }
+
+  if (message.audio || message.voice) {
+    const aud = message.audio || message.voice;
+    const fallbackName = aud.title
+      ? `${aud.performer ? `${aud.performer} - ` : ''}${aud.title}.mp3`
+      : caption
+        ? `${caption.slice(0, 60)}.mp3`
+        : `audio_${message.message_id || Date.now()}.ogg`;
+    const fileName = String(aud.file_name || fallbackName).trim();
+    return {
+      fileId: aud.file_id,
+      fileUniqueId: aud.file_unique_id || null,
+      originalFilename: fileName,
+      detectedType: 'audio',
+      telegramStorageType: 'audio',
+      mimeType: String(aud.mime_type || 'audio/mpeg').toLowerCase(),
+      fileSize: Number(aud.file_size || 0) || null,
+      caption,
+      text: '',
+      forwardChatTitle,
+      mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
+    };
+  }
+
+  if (text && !text.startsWith('/')) {
+    const urlMatch = text.match(/https?:\/\/[^\s<>"]+/i);
+    return {
+      fileId: urlMatch ? urlMatch[0] : text,
+      fileUniqueId: null,
+      originalFilename: text.split('\n')[0].trim().slice(0, 80) || 'ملاحظة نصية',
+      detectedType: urlMatch ? 'link' : 'text',
+      telegramStorageType: urlMatch ? 'link' : 'text',
+      mimeType: 'text/plain',
+      fileSize: text.length,
+      caption: text,
+      text,
+      forwardChatTitle,
+      mediaGroupId: null,
+    };
+  }
+
+  return null;
+}
+
+export function detectFileTypeFromNameAndMime(fileName = '', mime = '', fallback = 'doc') {
+  const lowerName = String(fileName || '').toLowerCase();
+  const lowerMime = String(mime || '').toLowerCase();
+
+  if (lowerName.endsWith('.pdf') || lowerMime.includes('pdf')) return 'pdf';
+  if (/\.(docx?|rtf|odt)$/i.test(lowerName) || lowerMime.includes('word') || lowerMime.includes('officedocument.wordprocessingml')) return 'word';
+  if (/\.(pptx?|key|odp)$/i.test(lowerName) || lowerMime.includes('powerpoint') || lowerMime.includes('presentation')) return 'powerpoint';
+  if (/\.(xlsx?|csv|ods)$/i.test(lowerName) || lowerMime.includes('spreadsheet') || lowerMime.includes('excel')) return 'spreadsheet';
+  if (/\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(lowerName) || lowerMime.startsWith('image/')) return 'photo';
+  if (/\.(mp3|m4a|wav|ogg|flac|aac)$/i.test(lowerName) || lowerMime.startsWith('audio/')) return 'audio';
+  if (/\.(mp4|mkv|mov|avi|webm)$/i.test(lowerName) || lowerMime.startsWith('video/')) return 'video';
+  if (/\.(txt|md|json|sql)$/i.test(lowerName) || lowerMime.startsWith('text/')) return 'text';
+  return fallback;
+}
+
+/**
+ * Map a rich detected file type to the canonical `content.file_type` stored in MEDBOT.
+ */
+export function toStorageFileType(detectedType) {
+  const t = String(detectedType || 'doc').toLowerCase();
+  if (t === 'photo' || t === 'image') return 'photo';
+  if (t === 'video') return 'video';
+  if (t === 'audio' || t === 'voice') return 'audio';
+  if (t === 'link') return 'link';
+  if (t === 'text') return 'text';
+  if (t === 'pdf') return 'pdf';
+  return 'doc';
+}
+
+/**
+ * Compute a deterministic SHA-256 content hash using Web Crypto API.
+ */
+export async function computeResourceContentHash(descriptor, rawBytes = null) {
+  const subtle = globalThis.crypto?.subtle;
+  if (rawBytes && rawBytes.byteLength > 0 && subtle) {
+    const digest = await subtle.digest('SHA-256', rawBytes);
+    return bufferToHex(digest);
+  }
+  const seed = [
+    descriptor?.fileUniqueId || '',
+    descriptor?.detectedType || '',
+    normalizeAcademicToken(descriptor?.originalFilename || ''),
+    descriptor?.fileSize || '',
+    descriptor?.detectedType === 'text' || descriptor?.detectedType === 'link'
+      ? normalizeAcademicToken(descriptor?.text || descriptor?.caption || '')
+      : '',
+  ].join('|');
+
+  if (subtle) {
+    const encoded = new TextEncoder().encode(seed);
+    const digest = await subtle.digest('SHA-256', encoded);
+    return bufferToHex(digest);
+  }
+  // Fallback simple hash
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fnv1a_${(hash >>> 0).toString(16)}`;
+}
+
+function bufferToHex(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+/**
+ * Generate a clean academic title without losing the original meaning.
+ */
+export function buildCleanAcademicTitle(descriptor, extracted = {}) {
+  const rawCaption = String(descriptor?.caption || '').trim();
+  const rawFile = String(descriptor?.originalFilename || '').trim();
+
+  // Strip extension from filename
+  const fileStem = rawFile
+    .replace(/\.[A-Za-z0-9]{2,5}$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // If caption first line is a concise academic title (not a long paragraph or command)
+  const firstCaptionLine = rawCaption
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith('#') && !l.startsWith('MEDBOT_META:') && l.length <= 120);
+
+  let baseTitle = '';
+  if (firstCaptionLine && firstCaptionLine.length >= 3 && (!fileStem || /^(doc|document|file|image|photo|video|audio|scan|img|vid)[\s_\d]*$/i.test(fileStem))) {
+    baseTitle = firstCaptionLine;
+  } else if (fileStem && fileStem.length >= 2) {
+    baseTitle = fileStem;
+  } else if (firstCaptionLine) {
+    baseTitle = firstCaptionLine;
+  } else {
+    baseTitle = extracted.subject ? `${extracted.subject} - ${extracted.section || 'مورد'}` : 'مورد أكاديمي';
+  }
+
+  // Extract lecture number if present in caption or filename
+  const combined = `${rawFile} ${rawCaption}`;
+  const lecMatch =
+    combined.match(/(?:محاضره|محاضرة|lecture|lec)\s*#?\s*(\d{1,2})/i) ||
+    combined.match(/\bL(\d{1,2})\b/i);
+  if (lecMatch && !/(?:محاضره|محاضرة|lecture|lec|\bL\d)/i.test(baseTitle)) {
+    baseTitle = `محاضرة ${lecMatch[1]} - ${baseTitle}`;
+  }
+
+  return baseTitle.slice(0, 140).trim();
+}
+
+/**
+ * Build the complete folder tree from the authoritative `folders` table.
+ */
+export async function loadAuthoritativeFolderTree(db) {
+  const rows = await all(
+    db,
+    'SELECT id, parent_id, name, node_type, description, keywords FROM folders ORDER BY COALESCE(parent_id, 0) ASC, id ASC',
+  );
+  const byId = new Map();
+  for (const row of rows) {
+    const id = Number(row[0]);
+    byId.set(id, {
+      id,
+      parentId: row[1] === null || row[1] === undefined ? 0 : Number(row[1]),
+      name: String(row[2] || '').trim(),
+      nodeType: String(row[3] || 'general').trim(),
+      description: String(row[4] || '').trim(),
+      keywords: String(row[5] || '').trim(),
+      childrenIds: [],
+    });
+  }
+  for (const node of byId.values()) {
+    if (node.parentId && byId.has(node.parentId)) {
+      byId.get(node.parentId).childrenIds.push(node.id);
+    }
+  }
+
+  const nodes = [];
+  for (const node of byId.values()) {
+    const chain = [];
+    const visited = new Set();
+    let cur = node;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      chain.unshift(cur);
+      cur = cur.parentId ? byId.get(cur.parentId) : null;
+    }
+    nodes.push({
+      ...node,
+      chain,
+      fullPath: chain.map((c) => c.name).join(' / '),
+      depth: chain.length,
+      isLeaf: node.childrenIds.length === 0,
+      normalizedChainTokens: chain.map((c) => normalizeAcademicToken(`${c.name} ${c.keywords || ''}`)),
+    });
+  }
+  return { byId, nodes };
+}
+
+/**
+ * Extract structured academic facets (level, term, block, subject, section, keywords)
+ * from combined text using bilingual lexicon matching.
+ */
+export function extractBilingualAcademicFacets(combinedText, detectedType = 'doc') {
+  const norm = normalizeAcademicToken(combinedText);
+  const findFacet = (entries) => {
+    let best = null;
+    let bestLen = 0;
+    for (const entry of entries) {
+      for (const term of entry.terms) {
+        const nt = normalizeAcademicToken(term);
+        if (!nt) continue;
+        // Match whole token boundary for short terms (<= 3 chars), substring for longer terms
+        const matched =
+          nt.length <= 3
+            ? new RegExp(`(?:^|\\s)${nt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`).test(norm)
+            : norm.includes(nt);
+        if (matched && nt.length > bestLen) {
+          best = entry;
+          bestLen = nt.length;
+        }
+      }
+    }
+    return best;
+  };
+
+  const levelMatch = findFacet(BILINGUAL_ACADEMIC_LEXICON.levels);
+  const termMatch = findFacet(BILINGUAL_ACADEMIC_LEXICON.terms);
+  const blockMatch = findFacet(BILINGUAL_ACADEMIC_LEXICON.blocks);
+  const subjectMatch = findFacet(BILINGUAL_ACADEMIC_LEXICON.subjects);
+  let sectionMatch = findFacet(BILINGUAL_ACADEMIC_LEXICON.sections);
+
+  if (!sectionMatch) {
+    if (detectedType === 'audio') {
+      sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'audio');
+    } else if (detectedType === 'video') {
+      sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'video');
+    } else if (detectedType === 'photo') {
+      sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'photo');
+    } else if (detectedType === 'powerpoint' || detectedType === 'pdf' || detectedType === 'word') {
+      sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.canonical === 'محاضرات');
+    }
+  }
+
+  return {
+    level: levelMatch?.canonical || null,
+    term: termMatch?.canonical || null,
+    block: blockMatch?.canonical || null,
+    subject: subjectMatch?.canonical || null,
+    section: sectionMatch?.canonical || null,
+    sectionNodeType: sectionMatch?.nodeType || toStorageFileType(detectedType),
+  };
+}
+
+/**
+ * Score existing hierarchy nodes against the input text and extracted facets.
+ */
+export function matchExistingHierarchyDeterministically(tree, combinedText, facets, hintFolderId = null) {
+  if (!tree?.nodes?.length) {
+    return { matchedFolderId: null, confidence: 0, closestParentId: 0, matchedNode: null };
+  }
+
+  const normInput = normalizeAcademicToken(combinedText);
+  const inputWords = new Set(normInput.split(/\s+/).filter((w) => w.length >= 2));
+
+  // Build bilingual synonym expansion for the input text so an English filename
+  // like "Anatomy_Lecture_1.pdf" matches an Arabic folder "التشريح / محاضرات"!
+  const expandedTerms = new Set([normInput]);
+  for (const group of Object.values(BILINGUAL_ACADEMIC_LEXICON)) {
+    for (const entry of group) {
+      const hit = entry.terms.some((t) => {
+        const nt = normalizeAcademicToken(t);
+        return nt.length <= 3
+          ? inputWords.has(nt)
+          : normInput.includes(nt);
+      });
+      if (hit) {
+        expandedTerms.add(normalizeAcademicToken(entry.canonical));
+        for (const syn of entry.terms) expandedTerms.add(normalizeAcademicToken(syn));
+      }
+    }
+  }
+  const expandedCorpus = [...expandedTerms].join(' ');
+
+  let bestNode = null;
+  let bestRawScore = 0;
+  let closestParentId = 0;
+  let closestParentScore = 0;
+
+  for (const node of tree.nodes) {
+    let matchedSegments = 0;
+    let totalScore = 0;
+    let leafSegmentMatched = false;
+
+    for (let i = 0; i < node.chain.length; i++) {
+      const seg = node.chain[i];
+      const segNorm = normalizeAcademicToken(seg.name);
+      if (!segNorm) continue;
+
+      const segWords = segNorm
+        .split(/\s+/)
+        .filter((w) => w.length >= 2 && !['قسم', 'مادة', 'بلوك', 'السنة', 'الفصل'].includes(w));
+      const exactMatch = expandedCorpus.includes(segNorm);
+      const wordOverlap =
+        segWords.length > 0
+          ? segWords.filter((w) => expandedCorpus.includes(w)).length / segWords.length
+          : 0;
+
+      if (exactMatch) {
+        matchedSegments += 1;
+        totalScore += i === node.chain.length - 1 ? 0.45 : 0.3;
+        if (i === node.chain.length - 1) leafSegmentMatched = true;
+      } else if (wordOverlap >= 0.5) {
+        matchedSegments += wordOverlap;
+        totalScore += wordOverlap * (i === node.chain.length - 1 ? 0.38 : 0.25);
+        if (i === node.chain.length - 1) leafSegmentMatched = true;
+      }
+    }
+
+    // Bonus if the node's own nodeType matches the detected resource section/storage type
+    if (
+      node.isLeaf &&
+      facets?.sectionNodeType &&
+      node.nodeType === facets.sectionNodeType &&
+      matchedSegments >= 1
+    ) {
+      totalScore += 0.28;
+      leafSegmentMatched = true;
+    }
+
+    // Bonus if node matches the hint folder from batch context (only when no conflicting leaf matched)
+    if (
+      hintFolderId &&
+      !leafSegmentMatched &&
+      (node.id === Number(hintFolderId) || node.chain.some((c) => c.id === Number(hintFolderId)))
+    ) {
+      totalScore += node.id === Number(hintFolderId) ? 0.22 : 0.1;
+    }
+
+    // Strongly prefer leaf folders over non-leaf container folders (year/term/block/subject)
+    if (node.isLeaf && matchedSegments >= Math.min(2, node.chain.length)) {
+      totalScore += 0.25;
+    } else if (!node.isLeaf) {
+      // Penalize non-leaf containers so a child leaf section always wins when matched
+      totalScore *= 0.65;
+    } else if (node.chain.length === 1 && matchedSegments === 1 && node.isLeaf) {
+      totalScore += 0.35;
+    }
+
+    if (totalScore > bestRawScore) {
+      bestRawScore = totalScore;
+      bestNode = node;
+    }
+
+    if (matchedSegments >= 1 && totalScore > closestParentScore) {
+      closestParentScore = totalScore;
+      closestParentId = node.id;
+    }
+  }
+
+  const bestScore = Math.min(0.98, bestRawScore);
+
+  if (bestNode && bestNode.isLeaf && bestScore >= AUTO_INSERT_CONFIDENCE_THRESHOLD) {
+    return {
+      matchedFolderId: bestNode.id,
+      confidence: Number(bestScore.toFixed(2)),
+      closestParentId: bestNode.parentId || 0,
+      matchedNode: bestNode,
+    };
+  }
+
+  return {
+    matchedFolderId: null,
+    confidence: Number(bestScore.toFixed(2)),
+    closestParentId: bestNode ? bestNode.id : closestParentId,
+    matchedNode: bestNode,
+  };
+}
+
+/**
+ * Discover and query configured AI providers (Gemini, Groq, OpenRouter) for
+ * structured JSON classification against the authoritative hierarchy tree.
+ */
+async function classifyWithAiProviders(db, env, { descriptor, tree, facets, documentExcerpt = '', batchContextText = '' }) {
+  const collegeSecrets = await getCollegeSecretsMap(db, env, env?.COLLEGE_ID || 'default').catch(() => ({}));
+  const effectiveEnv = { ...env, ...collegeSecrets };
+
+  const hasExplicitKeyInEnv = Boolean(
+    effectiveEnv?.GEMINI_API_KEY?.trim() ||
+      effectiveEnv?.GROQ_API_KEY?.trim() ||
+      effectiveEnv?.OPENROUTER_API_KEY?.trim(),
+  );
+  if (!hasExplicitKeyInEnv) return null;
+
+  const persisted = await aiRegistryGetHealthy(db).catch(() => []);
+  const out = persisted
+    .map((r) => ({
+      id: r[0],
+      provider: r[1],
+      model: r[2],
+      endpoint: r[3],
+      availability: r[4],
+      latency_ms: r[6],
+      success_rate: r[7],
+    }))
+    .filter(isModelSuitableForMedbot);
+
+  const discovered = await Promise.allSettled([
+    discoverGeminiModels(fetch, effectiveEnv),
+    discoverGroqModels(fetch, effectiveEnv),
+    discoverOpenrouterModels(fetch, effectiveEnv),
+  ]);
+  for (const d of discovered) {
+    if (d.status === 'fulfilled' && Array.isArray(d.value)) {
+      for (const item of d.value) {
+        if (isModelSuitableForMedbot(item)) out.push(item);
+      }
+    }
+  }
+
+  const dedup = new Map();
+  for (const item of out) {
+    dedup.set(`${item.provider}|${item.model}|${item.endpoint}`, item);
+  }
+  const pool = [...dedup.values()].slice(0, 6);
+  if (!pool.length) return null;
+
+  for (const item of pool) {
+    if (!item.id) {
+      item.id = await aiRegistryEnsure(
+        db,
+        item.provider,
+        item.model,
+        item.endpoint,
+        'DISCOVERED',
+        null,
+        'text_generation',
+      ).catch(() => null);
+    }
+  }
+
+  const hierarchyLines = tree.nodes.slice(0, 250).map(
+    (n) => `ID=${n.id} | Path="${n.fullPath}" | Type=${n.nodeType} | Leaf=${n.isLeaf ? 'yes' : 'no'}`,
+  );
+
+  const systemPrompt = [
+    'أنت محرك التصنيف الأكاديمي الذكي لمنصة MEDBOT.',
+    'مهمتك: قراءة بيانات الملف الأكاديمي ومطابقته مع شجرة الأقسام المعتمدة أدناه باللغتين العربية والإنجليزية.',
+    'قاعدة أمنية صارمة: لا تخترع معرف قسم (matchedFolderId) غير موجود في القائمة. إذا كان القسم المناسب موجوداً، أرجع رقم ID الخاص به وثقة >= 0.78.',
+    'إذا لم يوجد القسم المناسب في الشجرة، اجعل matchedFolderId: null واقترح المسار المطلوب في proposedSegments مع تحديد أقرب قسم أب موجود في closestParentId.',
+    'أجب بصيغة JSON فقط بدون أي نص إضافي.',
+  ].join('\n');
+
+  const userPrompt = JSON.stringify({
+    task: 'classify_academic_resource',
+    existingHierarchy: hierarchyLines,
+    resource: {
+      originalFilename: descriptor.originalFilename,
+      detectedType: descriptor.detectedType,
+      mimeType: descriptor.mimeType,
+      caption: descriptor.caption,
+      forwardSourceTitle: descriptor.forwardChatTitle,
+      batchContext: batchContextText || null,
+      documentExcerpt: documentExcerpt ? documentExcerpt.slice(0, 1500) : null,
+      preExtractedFacets: facets,
+    },
+    outputSchema: {
+      matchedFolderId: 'number or null (MUST be an existing ID from existingHierarchy if matched)',
+      confidence: 'number between 0.0 and 1.0',
+      cleanTitle: 'clean academic title in Arabic or English',
+      college: 'string or null',
+      level: 'string or null',
+      term: 'string or null',
+      block: 'string or null',
+      subject: 'string or null',
+      section: 'string or null',
+      closestParentId: 'number (0 if root, or existing folder ID)',
+      proposedSegments: [{ name: 'folder name', nodeType: 'year|term|block|subject|document|summaries|mcq|books|audio|video|photo|general' }],
+      reason: 'Arabic explanation of why it matched or why a new section is needed',
+    },
+  });
+
+  for (const item of pool) {
+    const started = Date.now();
+    try {
+      const raw = await callAiProvider({
+        item,
+        prompt: userPrompt,
+        systemPrompt,
+        fetchImpl: fetch,
+        env: effectiveEnv,
+      });
+      const latency = Date.now() - started;
+      if (item.id) {
+        await aiRegistryMarkSuccess(db, item.id, latency).catch(() => {});
+        await aiUsageRecord(db, item.id, { userId: null, latencyMs: latency, success: true }).catch(() => {});
+      }
+      const parsed = parseAiJsonObject(raw);
+      if (parsed && typeof parsed === 'object') {
+        return { ...parsed, provider: item.provider, model: item.model };
+      }
+    } catch (error) {
+      const [availability, auth, errorCategory] = classifyError(error);
+      if (item.id) {
+        await aiRegistryMarkFailure(db, item.id, errorCategory, availability, auth).catch(() => {});
+        await aiUsageRecord(db, item.id, {
+          userId: null,
+          latencyMs: Date.now() - started,
+          success: false,
+          errorCategory,
+        }).catch(() => {});
+      }
+    }
+  }
+  return null;
+}
+
+function parseAiJsonObject(rawText) {
+  const str = String(rawText ?? '').trim();
+  if (!str) return null;
+  const fenced = str.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : str;
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) return null;
+  try {
+    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build the proposed missing hierarchy segments starting from `closestParentId`.
+ */
+export function buildProposedHierarchySegments(tree, closestParentId, facets, aiResult = null) {
+  if (Array.isArray(aiResult?.proposedSegments) && aiResult.proposedSegments.length > 0) {
+    const valid = aiResult.proposedSegments
+      .filter((s) => s && typeof s.name === 'string' && s.name.trim())
+      .map((s) => ({
+        name: s.name.trim(),
+        nodeType: s.nodeType || 'general',
+      }));
+    if (valid.length > 0) return valid;
+  }
+
+  const parentNode = closestParentId ? tree.byId.get(Number(closestParentId)) : null;
+  const existingNames = new Set(
+    (parentNode?.chain || []).map((c) => normalizeAcademicToken(c.name)),
+  );
+
+  const desired = [
+    facets.level ? { name: facets.level, nodeType: 'year' } : null,
+    facets.term ? { name: facets.term, nodeType: 'term' } : null,
+    facets.block ? { name: facets.block, nodeType: 'block' } : null,
+    facets.subject ? { name: facets.subject, nodeType: 'subject' } : null,
+    facets.section ? { name: facets.section, nodeType: facets.sectionNodeType || 'document' } : null,
+  ].filter(Boolean);
+
+  const missing = desired.filter((d) => !existingNames.has(normalizeAcademicToken(d.name)));
+  if (missing.length > 0) return missing;
+
+  return [
+    {
+      name: facets.subject || 'مادة عامة',
+      nodeType: 'subject',
+    },
+    {
+      name: facets.section || 'محاضرات',
+      nodeType: facets.sectionNodeType || 'document',
+    },
+  ];
+}
+
+/**
+ * Main AI Content Classifier entrypoint.
+ *
+ * Step 1-5: Evaluates filename, extension, caption, forward source, and batch context.
+ * Step 6: Downloads and inspects document content ONLY when metadata is insufficient.
+ */
+export async function classifyAcademicResource({
+  db,
+  env = {},
+  bot = null,
+  descriptor,
+  batchContext = null,
+}) {
+  const tree = await loadAuthoritativeFolderTree(db);
+  const batchContextText = String(batchContext?.context_text || '').trim();
+  const hintFolderId = batchContext?.hint_folder_id ? Number(batchContext.hint_folder_id) : null;
+
+  const metadataCorpus = [
+    descriptor.originalFilename,
+    descriptor.caption,
+    descriptor.text,
+    descriptor.forwardChatTitle,
+    batchContextText,
+  ]
+    .filter(Boolean)
+    .join(' \n ');
+
+  let facets = extractBilingualAcademicFacets(metadataCorpus, descriptor.detectedType);
+  let detMatch = matchExistingHierarchyDeterministically(tree, metadataCorpus, facets, hintFolderId);
+
+  // Step 1: Try AI provider classification if deterministic confidence is below threshold
+  let aiResult = null;
+  if (detMatch.confidence < AUTO_INSERT_CONFIDENCE_THRESHOLD) {
+    aiResult = await classifyWithAiProviders(db, env, {
+      descriptor,
+      tree,
+      facets,
+      documentExcerpt: '',
+      batchContextText,
+    });
+  }
+
+  // Validate AI result against authoritative hierarchy
+  let resolvedFolderId = detMatch.matchedFolderId;
+  let resolvedConfidence = detMatch.confidence;
+  let classificationSource = detMatch.matchedFolderId ? 'deterministic_hierarchy' : 'heuristic';
+
+  if (aiResult && aiResult.matchedFolderId && tree.byId.has(Number(aiResult.matchedFolderId))) {
+    const aiConf = Number(aiResult.confidence || 0);
+    if (aiConf >= resolvedConfidence) {
+      resolvedFolderId = Number(aiResult.matchedFolderId);
+      resolvedConfidence = aiConf;
+      classificationSource = `ai:${aiResult.provider || 'model'}`;
+    }
+  }
+
+  // Step 6 (Selective Content Inspection): Read actual document content ONLY when
+  // metadata and filenames are insufficient to confidently classify.
+  let inspectedContentExcerpt = '';
+  if (
+    (!resolvedFolderId || resolvedConfidence < AUTO_INSERT_CONFIDENCE_THRESHOLD) &&
+    bot?.downloadFileText &&
+    descriptor.fileId &&
+    ['doc', 'pdf', 'word', 'text'].includes(descriptor.detectedType) &&
+    (!descriptor.fileSize || descriptor.fileSize <= 2 * 1024 * 1024)
+  ) {
+    try {
+      const rawContent = await bot.downloadFileText(descriptor.fileId);
+      // Extract readable Arabic/English text runs from the document header
+      const readable = String(rawContent || '')
+        .replace(/[^\p{L}\p{N}\s.,:;()-]+/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 2000);
+      if (readable.length >= 20) {
+        inspectedContentExcerpt = readable;
+        const enrichedCorpus = `${metadataCorpus}\n${readable}`;
+        facets = extractBilingualAcademicFacets(enrichedCorpus, descriptor.detectedType);
+        detMatch = matchExistingHierarchyDeterministically(tree, enrichedCorpus, facets, hintFolderId);
+
+        if (detMatch.matchedFolderId && detMatch.confidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD) {
+          resolvedFolderId = detMatch.matchedFolderId;
+          resolvedConfidence = detMatch.confidence;
+          classificationSource = 'content_inspection_deterministic';
+        } else {
+          const secondAi = await classifyWithAiProviders(db, env, {
+            descriptor,
+            tree,
+            facets,
+            documentExcerpt: readable,
+            batchContextText,
+          });
+          if (secondAi) {
+            aiResult = secondAi;
+            if (secondAi.matchedFolderId && tree.byId.has(Number(secondAi.matchedFolderId))) {
+              resolvedFolderId = Number(secondAi.matchedFolderId);
+              resolvedConfidence = Number(secondAi.confidence || 0.8);
+              classificationSource = `ai_content_inspection:${secondAi.provider || 'model'}`;
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal if binary file cannot be downloaded or decoded in test/offline mode
+    }
+  }
+
+  const mergedFacets = {
+    college: aiResult?.college || env?.COLLEGE_ID || 'default',
+    level: aiResult?.level || facets.level || null,
+    term: aiResult?.term || facets.term || null,
+    block: aiResult?.block || facets.block || null,
+    subject: aiResult?.subject || facets.subject || null,
+    section: aiResult?.section || facets.section || null,
+    sectionNodeType: facets.sectionNodeType || toStorageFileType(descriptor.detectedType),
+    inspectedContent: Boolean(inspectedContentExcerpt),
+  };
+
+  const cleanTitle =
+    (aiResult?.cleanTitle && String(aiResult.cleanTitle).trim().slice(0, 140)) ||
+    buildCleanAcademicTitle(descriptor, mergedFacets);
+
+  // Verify the matched folder truly exists in the authoritative hierarchy
+  const matchedNode = resolvedFolderId ? tree.byId.get(Number(resolvedFolderId)) : null;
+  if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD) {
+    return {
+      status: 'matched',
+      matchedFolderId: matchedNode.id,
+      matchedPath: matchedNode.fullPath,
+      cleanTitle,
+      confidence: resolvedConfidence,
+      classificationSource,
+      extractedMetadata: mergedFacets,
+      closestParentId: matchedNode.parentId || 0,
+      proposedSegments: [],
+      reason: aiResult?.reason || `تطابق مؤكد مع القسم الموجود (${matchedNode.fullPath})`,
+    };
+  }
+
+  // Otherwise prepare a structure proposal for Owner Approval (NO automatic folder creation!)
+  const closestParentId =
+    (aiResult?.closestParentId && tree.byId.has(Number(aiResult.closestParentId))
+      ? Number(aiResult.closestParentId)
+      : detMatch.closestParentId) || 0;
+  const parentNode = closestParentId ? tree.byId.get(closestParentId) : null;
+  const proposedSegments = buildProposedHierarchySegments(tree, closestParentId, mergedFacets, aiResult);
+  const prefixPath = parentNode ? `${parentNode.fullPath} / ` : '';
+  const proposedPathDisplay = `${prefixPath}${proposedSegments.map((s) => s.name).join(' / ')}`;
+
+  const reason =
+    !tree.nodes.length
+      ? 'قاعدة البيانات لا تحتوي على أي أقسام أكاديمية مسجلة بعد؛ يتطلب موافقة المالك لإنشاء المسار.'
+      : aiResult?.reason ||
+        (resolvedConfidence > 0
+          ? `درجة الثقة (${Math.round(resolvedConfidence * 100)}%) أقل من الحد الآمن للإدراج التلقائي أو أن القسم الفرعي غير موجود.`
+          : 'لم يتم العثور على قسم مطابق في الهيكل الأكاديمي الحالي.');
+
+  return {
+    status: 'needs_owner_approval',
+    matchedFolderId: null,
+    matchedPath: null,
+    cleanTitle,
+    confidence: resolvedConfidence,
+    classificationSource,
+    extractedMetadata: mergedFacets,
+    closestParentId,
+    proposedSegments,
+    proposedPathDisplay,
+    reason,
+  };
+}

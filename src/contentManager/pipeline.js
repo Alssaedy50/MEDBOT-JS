@@ -1,0 +1,1250 @@
+/**
+ * Dedicated AI Content Management System — Ingestion Pipeline, Duplicate Guard,
+ * Auto-Insertion, Archive Sync, and Owner Approval Executor.
+ */
+
+import { all, get, run } from '../db/d1/core.js';
+import { addContent } from '../db/d1/registry.js';
+import {
+  decodeArchiveMeta,
+  publishResourceToWorkerArchive,
+  resolveWorkerArchiveChannel,
+  resolveWorkerArchiveChannelAsync,
+} from '../telegram/workerAdmin.js';
+import {
+  assertOwnerStructureAuthorization,
+  ensureContentManagerSchema,
+  isStrictPlatformOwner,
+  ownerCreateAcademicHierarchyChain,
+  recordContentManagerAudit,
+  resolveOwnerTelegramId,
+} from './schema.js';
+import {
+  classifyAcademicResource,
+  computeResourceContentHash,
+  extractTelegramResourceDescriptor,
+  toStorageFileType,
+} from './classifier.js';
+
+const BATCH_WINDOW_MS = 10 * 60 * 1000; // 10 minutes batch window
+
+const esc = (v) =>
+  String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+/**
+ * Normalize a Telegram channel/group identifier (`-100...` or `@username`).
+ */
+export function normalizeChatIdentifier(raw) {
+  return resolveWorkerArchiveChannel({ MEDBOT_ARCHIVE_CHANNEL: String(raw ?? '').trim() });
+}
+
+/**
+ * Check if a message/post originated from the bot's own Archive Channel or carries
+ * MEDBOT archive metadata (Self-Ingestion Loop Prevention).
+ */
+export async function isOwnArchiveMessage(db, message, env = {}) {
+  if (!message || typeof message !== 'object') return false;
+  const textAndCaption = `${message.text || ''}\n${message.caption || ''}`;
+  if (decodeArchiveMeta(textAndCaption, message)) return true;
+  if (/MEDBOT_META:|أرشيف موارد منصة MEDBOT|بطاقة فهرسة قسم دراسي — MEDBOT|medbot-cloud-backup\.json/i.test(textAndCaption)) {
+    return true;
+  }
+
+  const archiveChannel = await resolveWorkerArchiveChannelAsync(db, env);
+  if (!archiveChannel) return false;
+
+  const chatId = String(message.chat?.id ?? '');
+  const chatUsername = message.chat?.username ? `@${message.chat.username}`.toLowerCase() : '';
+  const fwdChatId = String(
+    message.forward_from_chat?.id || message.forward_origin?.chat?.id || '',
+  );
+  const fwdUsername = (
+    message.forward_from_chat?.username ||
+    message.forward_origin?.chat?.username ||
+    ''
+  ).toLowerCase();
+
+  const normArchive = archiveChannel.toLowerCase();
+  if (chatId && normArchive === chatId) return true;
+  if (chatUsername && normArchive === chatUsername) return true;
+  if (fwdChatId && normArchive === fwdChatId) return true;
+  if (fwdUsername && normArchive === `@${fwdUsername}`) return true;
+
+  return false;
+}
+
+/**
+ * Check whether an incoming chat/channel is an authorized input source.
+ *
+ * Supports:
+ *  - Platform Owner private chat (`chat.type === 'private'` and `from.id === ownerId`)
+ *  - Configured primary input channel (`env.INPUT_CHANNEL_ID`, `env.MEDBOT_INPUT_CHANNEL`, `settings.input_channel_id`)
+ *  - Explicitly registered channels/groups in `ingestion_sources`
+ *  - Multi-channel/group mode (`allow_any_input_channel`, enabled by default unless `input_strict_whitelist === '1'` or an explicit `env.INPUT_CHANNEL_ID` is locked with `STRICT_INPUT_CHANNEL=1`).
+ */
+export async function isAuthorizedInputSource(db, { chat, from }, env = {}) {
+  await ensureContentManagerSchema(db);
+  const chatId = String(chat?.id ?? '');
+  const chatUsername = chat?.username ? `@${chat.username}`.toLowerCase() : '';
+  const chatType = String(chat?.type || 'private');
+
+  // Never allow the Archive Channel as an input source
+  const archiveChannel = (await resolveWorkerArchiveChannelAsync(db, env)).toLowerCase();
+  if (archiveChannel && (archiveChannel === chatId || (chatUsername && archiveChannel === chatUsername))) {
+    return false;
+  }
+
+  // Private chat: only the Platform Owner is authorized
+  if (chatType === 'private') {
+    return isStrictPlatformOwner(db, from?.id ?? chat?.id, env);
+  }
+
+  // Check explicit configured input channel in env or settings
+  const envInput = normalizeChatIdentifier(env?.INPUT_CHANNEL_ID || env?.MEDBOT_INPUT_CHANNEL || '').toLowerCase();
+  const settingRow = await get(
+    db,
+    "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1",
+  ).catch(() => null);
+  const settingInput = normalizeChatIdentifier(settingRow?.[0] || '').toLowerCase();
+
+  if (envInput && (envInput === chatId || (chatUsername && envInput === chatUsername))) {
+    return true;
+  }
+  if (settingInput && (settingInput === chatId || (chatUsername && settingInput === chatUsername))) {
+    return true;
+  }
+
+  // Check `ingestion_sources` table
+  const collegeId = String(env?.COLLEGE_ID || 'default');
+  const rows = await all(
+    db,
+    'SELECT chat_id, enabled FROM ingestion_sources WHERE college_id = ?',
+    [collegeId],
+  ).catch(() => []);
+  for (const [savedChatId, enabled] of rows) {
+    const normSaved = String(savedChatId || '').toLowerCase();
+    if (normSaved === chatId || (chatUsername && normSaved === chatUsername)) {
+      return Number(enabled) === 1;
+    }
+  }
+
+  // Check if strict whitelist mode is enforced
+  const strictRow = await get(
+    db,
+    "SELECT value FROM settings WHERE key = 'input_strict_whitelist' LIMIT 1",
+  ).catch(() => null);
+  const isStrict =
+    String(strictRow?.[0] ?? '') === '1' ||
+    String(env?.STRICT_INPUT_CHANNEL ?? '') === '1' ||
+    Boolean(envInput && String(env?.STRICT_INPUT_CHANNEL ?? '') !== '0' && rows.length === 0 && !settingInput && env?.STRICT_INPUT_CHANNEL !== undefined);
+
+  if (isStrict) {
+    return false;
+  }
+
+  // If a sender user is present in a group/supergroup and is the owner, or if it's a channel/group post in multi-source mode
+  return true;
+}
+
+/**
+ * Add or update an authorized input channel/group. (Owner-only)
+ */
+export async function registerAuthorizedInputSource(
+  db,
+  env,
+  { ownerId, chatId, chatTitle = null, chatType = 'channel', setAsPrimary = true },
+) {
+  await assertOwnerStructureAuthorization(db, ownerId, env, {
+    operation: 'configure_input_channel',
+    target: chatId,
+  });
+  await ensureContentManagerSchema(db);
+  const normalized = normalizeChatIdentifier(chatId);
+  if (!normalized) {
+    return { ok: false, text: '⚠️ معرّف قناة الإدخال غير صالح.' };
+  }
+
+  const collegeId = String(env?.COLLEGE_ID || 'default');
+  await run(
+    db,
+    `INSERT INTO ingestion_sources (college_id, chat_id, chat_title, chat_type, enabled, added_by)
+     VALUES (?, ?, ?, ?, 1, ?)
+     ON CONFLICT(college_id, chat_id) DO UPDATE SET
+       chat_title = COALESCE(excluded.chat_title, ingestion_sources.chat_title),
+       enabled = 1`,
+    [collegeId, normalized, chatTitle, chatType, Number(ownerId)],
+  );
+
+  if (setAsPrimary) {
+    await run(
+      db,
+      "INSERT INTO settings(key, value) VALUES('input_channel_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [normalized],
+    );
+  }
+
+  await recordContentManagerAudit(db, {
+    actorId: Number(ownerId),
+    actorRole: 'owner',
+    action: 'owner_config.set_input_channel',
+    targetType: 'channel',
+    targetId: normalized,
+    details: { chatTitle, setAsPrimary },
+  });
+
+  return {
+    ok: true,
+    channel: normalized,
+    text: `✅ <b>تم اعتماد قناة/مجموعة الإدخال بنجاح!</b>\n📡 المعرّف: <code>${esc(normalized)}</code>${chatTitle ? `\n🏷 الاسم: <b>${esc(chatTitle)}</b>` : ''}`,
+  };
+}
+
+/**
+ * Resolve or advance the batch context for a chat so a batch of files arriving
+ * together shares a `batch_id`, preserves sequential `sequence_no`, and inherits
+ * batch-level academic context captions.
+ */
+export async function resolveOrUpdateBatchContext(
+  db,
+  { chatId, collegeId = 'default', mediaGroupId = null, caption = '', isContextOnlyText = false, hintFolderId = null },
+) {
+  await ensureContentManagerSchema(db);
+  const key = String(chatId);
+  const now = Date.now();
+  const existing = await get(
+    db,
+    'SELECT batch_id, context_text, hint_folder_id, sequence_counter, updated_at FROM ingestion_batch_contexts WHERE chat_id = ?',
+    [key],
+  ).catch(() => null);
+
+  let batchId;
+  let contextText = '';
+  let resolvedHintFolderId = hintFolderId;
+  let sequenceNo = 1;
+
+  const isRecent = existing && now - Number(existing[4] || 0) <= BATCH_WINDOW_MS;
+  if (mediaGroupId) {
+    batchId = `mg_${key}_${mediaGroupId}`;
+    if (isRecent) {
+      contextText = String(existing[1] || '');
+      resolvedHintFolderId = resolvedHintFolderId ?? existing[2] ?? null;
+      sequenceNo = Number(existing[3] || 0) + 1;
+    }
+  } else if (isRecent && !isContextOnlyText) {
+    batchId = String(existing[0]);
+    contextText = String(existing[1] || '');
+    resolvedHintFolderId = resolvedHintFolderId ?? existing[2] ?? null;
+    sequenceNo = Number(existing[3] || 0) + 1;
+  } else {
+    batchId = `batch_${key}_${now}`;
+    sequenceNo = isContextOnlyText ? 0 : 1;
+  }
+
+  // If this item has an academic context caption (or is a batch context header), update contextText
+  const cleanCaption = String(caption || '').trim();
+  if (isContextOnlyText && cleanCaption) {
+    contextText = cleanCaption.slice(0, 500);
+  } else if (cleanCaption && cleanCaption.length >= 6 && (!contextText || mediaGroupId)) {
+    contextText = cleanCaption.slice(0, 500);
+  }
+
+  await run(
+    db,
+    `INSERT INTO ingestion_batch_contexts (chat_id, college_id, batch_id, context_text, hint_folder_id, sequence_counter, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(chat_id) DO UPDATE SET
+       batch_id = excluded.batch_id,
+       context_text = excluded.context_text,
+       hint_folder_id = excluded.hint_folder_id,
+       sequence_counter = excluded.sequence_counter,
+       updated_at = excluded.updated_at`,
+    [key, collegeId, batchId, contextText || null, resolvedHintFolderId, sequenceNo, now],
+  ).catch(() => {});
+
+  return {
+    batch_id: batchId,
+    context_text: contextText,
+    hint_folder_id: resolvedHintFolderId,
+    sequence_no: Math.max(1, sequenceNo),
+  };
+}
+
+/**
+ * Check if a resource is a duplicate of an already-inserted content item or active job.
+ */
+export async function findDuplicateResource(db, { collegeId = 'default', fileId, fileUniqueId, contentHash }) {
+  // 1. Check `ingestion_jobs` by file_unique_id or content_hash or file_id
+  if (fileUniqueId) {
+    const jobByUid = await get(
+      db,
+      "SELECT id, content_id, clean_title, matched_folder_id FROM ingestion_jobs WHERE college_id = ? AND file_unique_id = ? AND status IN ('inserted', 'pending_approval') ORDER BY id ASC LIMIT 1",
+      [collegeId, String(fileUniqueId)],
+    ).catch(() => null);
+    if (jobByUid) {
+      return {
+        isDuplicate: true,
+        reason: 'duplicate_file_unique_id',
+        duplicateOfJobId: Number(jobByUid[0]),
+        duplicateOfContentId: jobByUid[1] ? Number(jobByUid[1]) : null,
+        existingTitle: jobByUid[2],
+      };
+    }
+  }
+
+  if (fileId) {
+    const contentByFid = await get(
+      db,
+      'SELECT id, title, folder_id FROM content WHERE file_id = ? LIMIT 1',
+      [String(fileId)],
+    ).catch(() => null);
+    if (contentByFid) {
+      return {
+        isDuplicate: true,
+        reason: 'duplicate_file_id',
+        duplicateOfJobId: null,
+        duplicateOfContentId: Number(contentByFid[0]),
+        existingTitle: contentByFid[1],
+      };
+    }
+  }
+
+  if (contentHash) {
+    const jobByHash = await get(
+      db,
+      "SELECT id, content_id, clean_title FROM ingestion_jobs WHERE college_id = ? AND content_hash = ? AND status IN ('inserted', 'pending_approval') ORDER BY id ASC LIMIT 1",
+      [collegeId, String(contentHash)],
+    ).catch(() => null);
+    if (jobByHash) {
+      return {
+        isDuplicate: true,
+        reason: 'duplicate_content_hash',
+        duplicateOfJobId: Number(jobByHash[0]),
+        duplicateOfContentId: jobByHash[1] ? Number(jobByHash[1]) : null,
+        existingTitle: jobByHash[2],
+      };
+    }
+  }
+
+  return { isDuplicate: false };
+}
+
+/**
+ * Format and send an immediate Owner Approval Notification when no existing
+ * section matches or when AI proposes a new academic hierarchy path.
+ */
+export async function sendOwnerApprovalNotification(db, bot, env, { job, proposal, classification }) {
+  const ownerId = await resolveOwnerTelegramId(db, env);
+  if (!ownerId || !bot?.sendMessage) return null;
+
+  const meta = classification.extractedMetadata || {};
+  const facetsLines = [
+    meta.level ? `🎓 المستوى: <b>${esc(meta.level)}</b>` : '',
+    meta.term ? `📅 الفصل/الترم: <b>${esc(meta.term)}</b>` : '',
+    meta.block ? `🧩 البلوك: <b>${esc(meta.block)}</b>` : '',
+    meta.subject ? `📚 المادة: <b>${esc(meta.subject)}</b>` : '',
+    meta.section ? `📂 القسم: <b>${esc(meta.section)}</b>` : '',
+  ].filter(Boolean);
+
+  // Count how many pending jobs exist in this batch
+  const batchCountRow = await get(
+    db,
+    "SELECT COUNT(*) FROM ingestion_jobs WHERE batch_id = ? AND status = 'pending_approval'",
+    [job.batchId],
+  ).catch(() => [1]);
+  const batchPendingCount = Number(batchCountRow?.[0] ?? 1);
+
+  const text = [
+    `🔔 <b>طلب موافقة المالك على تصنيف / إنشاء مسار أكاديمي (#${job.id})</b>`,
+    '━━━━━━━━━━━━━━━━━━',
+    `📎 <b>الملف الأصلي:</b> <code>${esc(job.originalFilename || 'بدون اسم')}</code>`,
+    `📄 <b>العنوان المقترح:</b> <b>${esc(classification.cleanTitle)}</b>`,
+    `🗂 <b>نوع الملف المكتشف:</b> <code>${esc(job.detectedType)}</code>`,
+    job.caption ? `📝 <b>النص/الوصف:</b> ${esc(String(job.caption).slice(0, 140))}` : '',
+    '',
+    '🔎 <b>المعلومات الأكاديمية المستخرجة:</b>',
+    facetsLines.length ? facetsLines.join('\n') : '• لم تتوفر مؤشرات كافية في الاسم',
+    '',
+    `🧭 <b>الوجهة المقترحة:</b>\n<code>${esc(proposal.proposedPathDisplay)}</code>`,
+    `⚠️ <b>سبب إيقاف الإدراج التلقائي:</b>\n${esc(proposal.reason)}`,
+    batchPendingCount > 1
+      ? `\n📦 <b>دفعة نشطة:</b> يوجد <b>${batchPendingCount}</b> ملفات معلقة في هذه الدفعة.`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const rows = [
+    [
+      {
+        text: '✅ اعتماد إنشاء المسار وإدراج الملف',
+        callback_data: `cm_app_create:${job.id}`,
+      },
+    ],
+    [
+      {
+        text: '📦 اعتماد المسار وإدراج كل ملفات الدفعة المماثلة',
+        callback_data: `cm_app_batch_create:${job.id}`,
+      },
+    ],
+    [
+      {
+        text: '📂 اختيار قسم موجود يدوياً',
+        callback_data: `cm_app_pick:${job.id}:0`,
+      },
+      {
+        text: '📋 قائمة الدفعات المعلقة',
+        callback_data: 'cm_approvals',
+      },
+    ],
+    [
+      {
+        text: '⏳ تأجيل',
+        callback_data: `cm_app_postpone:${job.id}`,
+      },
+      {
+        text: '❌ رفض',
+        callback_data: `cm_app_reject:${job.id}`,
+      },
+    ],
+  ];
+
+  try {
+    const sent = await bot.sendMessage(ownerId, text, {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: rows },
+    });
+    if (sent?.message_id) {
+      await run(
+        db,
+        'UPDATE ingestion_jobs SET notification_message_id = ? WHERE id = ?',
+        [Number(sent.message_id), Number(job.id)],
+      ).catch(() => {});
+    }
+    return sent;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Perform the actual database insertion into `content` + deduplicated compact
+ * Archive Channel publishing + audit log entry.
+ */
+export async function insertAndArchiveClassifiedResource(
+  db,
+  bot,
+  env,
+  {
+    jobId,
+    folderId,
+    cleanTitle,
+    fileId,
+    detectedType,
+    originalFilename,
+    extractedMetadata = {},
+    actorId = null,
+    sourceType = 'ai_auto',
+  },
+) {
+  const fid = Number(folderId);
+  // Read-only verification that target folder exists in `folders`
+  const folderRow = await get(db, 'SELECT id, name FROM folders WHERE id = ?', [fid]);
+  if (!folderRow) {
+    throw new Error(`Target folder #${fid} does not exist in authoritative hierarchy.`);
+  }
+
+  const storageType = toStorageFileType(detectedType);
+  const contentId = await addContent(
+    db,
+    fid,
+    cleanTitle,
+    fileId,
+    storageType,
+    sourceType,
+    null,
+    actorId ? Number(actorId) : null,
+  );
+
+  // Store original filename and extracted academic keywords on the content record
+  const keywordsStr = [
+    originalFilename,
+    extractedMetadata?.level,
+    extractedMetadata?.term,
+    extractedMetadata?.block,
+    extractedMetadata?.subject,
+    extractedMetadata?.section,
+    detectedType,
+  ]
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 400);
+
+  await run(
+    db,
+    'UPDATE content SET description = ?, keywords = ? WHERE id = ?',
+    [originalFilename ? `الملف الأصلي: ${originalFilename}` : null, keywordsStr || null, Number(contentId)],
+  ).catch(() => {});
+
+  // Publish immediately to the Archive Channel with compact hidden details & zero duplication
+  let archiveMessageId = null;
+  try {
+    const arc = await publishResourceToWorkerArchive(db, bot, env, contentId, {
+      skipAutoBackup: true,
+      includeSectionHeader: false,
+      originalFilename,
+    });
+    if (arc?.ok && arc.message_id) {
+      archiveMessageId = Number(arc.message_id);
+    }
+  } catch {
+    // Non-fatal if archive channel is not yet configured
+  }
+
+  if (jobId) {
+    await run(
+      db,
+      `UPDATE ingestion_jobs
+       SET status = 'inserted',
+           status_reason = 'auto_inserted',
+           matched_folder_id = ?,
+           clean_title = ?,
+           content_id = ?,
+           archive_message_id = ?,
+           error_message = NULL,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [fid, cleanTitle, Number(contentId), archiveMessageId, Number(jobId)],
+    );
+  }
+
+  await recordContentManagerAudit(db, {
+    actorId: actorId ? Number(actorId) : null,
+    actorRole: sourceType === 'ai_auto' ? 'ai_classifier' : 'owner',
+    action: sourceType === 'ai_auto' ? 'ai_content.auto_insert' : 'owner_content.approved_insert',
+    targetType: 'content',
+    targetId: contentId,
+    details: {
+      jobId,
+      folderId: fid,
+      cleanTitle,
+      originalFilename,
+      detectedType,
+      archiveMessageId,
+    },
+  });
+
+  return { contentId: Number(contentId), folderId: fid, archiveMessageId };
+}
+
+/**
+ * Ingest a single Telegram message or `channel_post` (or an item inside a batch).
+ *
+ * Returns a structured summary `{ ok, status, jobId, contentId, folderId, cleanTitle, ... }`.
+ */
+export async function ingestTelegramAcademicMessage({
+  db,
+  bot = null,
+  env = {},
+  message,
+  updateId = null,
+  notifyOwnerChatOnAutoInsert = false,
+}) {
+  await ensureContentManagerSchema(db);
+  if (!message || typeof message !== 'object') {
+    return { ok: false, status: 'ignored', reason: 'empty_message' };
+  }
+
+  // 1. Self-Ingestion Loop Protection: Never process the bot's own archive posts
+  if (await isOwnArchiveMessage(db, message, env)) {
+    return { ok: false, status: 'ignored_archive_self', reason: 'own_archive_message' };
+  }
+
+  // 2. Source Authorization Check
+  const chat = message.chat || {};
+  const from = message.from || null;
+  const authorized = await isAuthorizedInputSource(db, { chat, from }, env);
+  if (!authorized) {
+    await recordContentManagerAudit(db, {
+      actorId: from?.id ?? null,
+      actorRole: 'unauthorized',
+      action: 'security.unauthorized_input_source_ignored',
+      targetType: 'chat',
+      targetId: chat?.id ?? null,
+      details: { chatTitle: chat?.title || null, chatType: chat?.type || null },
+    });
+    return { ok: false, status: 'unauthorized_source', reason: 'unauthorized_channel_or_user' };
+  }
+
+  const collegeId = String(env?.COLLEGE_ID || 'default');
+  const rawText = String(message.text || '').trim();
+
+  // 3. Check if this is a pure batch-context header text (e.g. "#دفعة ..." or "دفعة: ...")
+  const isMedia = Boolean(
+    message.document ||
+      (Array.isArray(message.photo) && message.photo.length) ||
+      message.video ||
+      message.video_note ||
+      message.audio ||
+      message.voice,
+  );
+  if (!isMedia && rawText && (/^(?:#دفعة|#سياق|دفعة\s*:|سياق\s*:|batch\s*:)/i.test(rawText))) {
+    const cleanedCtx = rawText.replace(/^(?:#دفعة|#سياق|دفعة\s*:|سياق\s*:|batch\s*:)\s*/i, '').trim();
+    const ctx = await resolveOrUpdateBatchContext(db, {
+      chatId: chat.id,
+      collegeId,
+      caption: cleanedCtx,
+      isContextOnlyText: true,
+    });
+    return {
+      ok: true,
+      status: 'batch_context_updated',
+      batchId: ctx.batch_id,
+      contextText: ctx.context_text,
+    };
+  }
+
+  const descriptor = extractTelegramResourceDescriptor(message);
+  if (!descriptor) {
+    return { ok: false, status: 'ignored', reason: 'no_extractable_resource' };
+  }
+
+  // 4. Resolve batch ID & sequence ordering
+  const batchContext = await resolveOrUpdateBatchContext(db, {
+    chatId: chat.id,
+    collegeId,
+    mediaGroupId: descriptor.mediaGroupId,
+    caption: descriptor.caption,
+    isContextOnlyText: false,
+  });
+
+  // 5. Compute content hash & check duplicates
+  const contentHash = await computeResourceContentHash(descriptor);
+  const dup = await findDuplicateResource(db, {
+    collegeId,
+    fileId: descriptor.fileId,
+    fileUniqueId: descriptor.fileUniqueId,
+    contentHash,
+  });
+
+  if (dup.isDuplicate) {
+    const dupInsert = await run(
+      db,
+      `INSERT INTO ingestion_jobs (
+        college_id, batch_id, sequence_no, update_id, source_chat_id, source_chat_title,
+        source_message_id, media_group_id, actor_id, file_id, file_unique_id, content_hash,
+        original_filename, detected_type, mime_type, file_size, caption, clean_title,
+        status, status_reason, duplicate_of_content_id, duplicate_of_job_id, attempts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'duplicate', ?, ?, ?, 1)`,
+      [
+        collegeId,
+        batchContext.batch_id,
+        batchContext.sequence_no,
+        updateId,
+        String(chat.id),
+        chat.title || null,
+        message.message_id || null,
+        descriptor.mediaGroupId,
+        from?.id ?? null,
+        descriptor.fileId,
+        descriptor.fileUniqueId,
+        contentHash,
+        descriptor.originalFilename,
+        descriptor.detectedType,
+        descriptor.mimeType,
+        descriptor.fileSize,
+        descriptor.caption || null,
+        dup.existingTitle || descriptor.originalFilename,
+        dup.reason,
+        dup.duplicateOfContentId,
+        dup.duplicateOfJobId,
+      ],
+    );
+    const dupJobId = Number(dupInsert?.lastInsertRowid ?? dupInsert?.meta?.last_row_id ?? 0);
+    await recordContentManagerAudit(db, {
+      actorId: from?.id ?? null,
+      actorRole: 'system',
+      action: 'ai_content.duplicate_skipped',
+      targetType: 'ingestion_job',
+      targetId: dupJobId,
+      details: {
+        originalFilename: descriptor.originalFilename,
+        reason: dup.reason,
+        duplicateOfContentId: dup.duplicateOfContentId,
+      },
+    });
+    return {
+      ok: true,
+      status: 'duplicate',
+      jobId: dupJobId,
+      reason: dup.reason,
+      existingTitle: dup.existingTitle,
+      duplicateOfContentId: dup.duplicateOfContentId,
+    };
+  }
+
+  // 6. Create persistent `ingestion_jobs` record in `processing` state
+  const jobInsert = await run(
+    db,
+    `INSERT INTO ingestion_jobs (
+      college_id, batch_id, sequence_no, update_id, source_chat_id, source_chat_title,
+      source_message_id, media_group_id, actor_id, file_id, file_unique_id, content_hash,
+      original_filename, detected_type, mime_type, file_size, caption, status, attempts
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', 1)`,
+    [
+      collegeId,
+      batchContext.batch_id,
+      batchContext.sequence_no,
+      updateId,
+      String(chat.id),
+      chat.title || null,
+      message.message_id || null,
+      descriptor.mediaGroupId,
+      from?.id ?? null,
+      descriptor.fileId,
+      descriptor.fileUniqueId,
+      contentHash,
+      descriptor.originalFilename,
+      descriptor.detectedType,
+      descriptor.mimeType,
+      descriptor.fileSize,
+      descriptor.caption || null,
+    ],
+  );
+  const jobId = Number(jobInsert?.lastInsertRowid ?? jobInsert?.meta?.last_row_id ?? 0);
+
+  // 7. Classify via AI Content Classifier
+  try {
+    const classification = await classifyAcademicResource({
+      db,
+      env,
+      bot,
+      descriptor,
+      batchContext,
+    });
+
+    await run(
+      db,
+      `UPDATE ingestion_jobs
+       SET extracted_metadata = ?,
+           clean_title = ?,
+           confidence = ?,
+           classification_source = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [
+        JSON.stringify(classification.extractedMetadata || {}),
+        classification.cleanTitle,
+        classification.confidence,
+        classification.classificationSource,
+        jobId,
+      ],
+    );
+
+    if (classification.status === 'matched' && classification.matchedFolderId) {
+      // Update batch hint_folder_id so subsequent generic files in the same burst inherit this section
+      await run(
+        db,
+        'UPDATE ingestion_batch_contexts SET hint_folder_id = ? WHERE chat_id = ?',
+        [Number(classification.matchedFolderId), String(chat.id)],
+      ).catch(() => {});
+
+      const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
+        jobId,
+        folderId: classification.matchedFolderId,
+        cleanTitle: classification.cleanTitle,
+        fileId: descriptor.fileId,
+        detectedType: descriptor.detectedType,
+        originalFilename: descriptor.originalFilename,
+        extractedMetadata: classification.extractedMetadata,
+        actorId: from?.id ?? null,
+        sourceType: 'ai_auto',
+      });
+
+      if (notifyOwnerChatOnAutoInsert && chat.type === 'private' && bot?.sendMessage) {
+        await bot
+          .sendMessage(
+            chat.id,
+            `✅ <b>تم تصنيف وإدراج المورد تلقائياً!</b>\n` +
+              `📄 <b>${esc(classification.cleanTitle)}</b>\n` +
+              `🧭 المسار: <code>${esc(classification.matchedPath)}</code>\n` +
+              (inserted.archiveMessageId ? `🗄 تم أرشفته بصيغة مختصرة ومخفية في قناة الأرشيف.` : ''),
+            { parse_mode: 'HTML' },
+          )
+          .catch(() => {});
+      }
+
+      return {
+        ok: true,
+        status: 'inserted',
+        jobId,
+        batchId: batchContext.batch_id,
+        sequenceNo: batchContext.sequence_no,
+        contentId: inserted.contentId,
+        folderId: inserted.folderId,
+        matchedPath: classification.matchedPath,
+        cleanTitle: classification.cleanTitle,
+        archiveMessageId: inserted.archiveMessageId,
+      };
+    }
+
+    // 8. Pause automatic insertion and enter Owner Approval Queue
+    await run(
+      db,
+      `UPDATE ingestion_jobs
+       SET status = 'pending_approval',
+           status_reason = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [classification.reason, jobId],
+    );
+
+    const propInsert = await run(
+      db,
+      `INSERT INTO structure_proposals (
+        college_id, job_id, batch_id, closest_parent_id, proposed_path_json,
+        proposed_path_display, extracted_info_json, reason, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+      [
+        collegeId,
+        jobId,
+        batchContext.batch_id,
+        Number(classification.closestParentId || 0),
+        JSON.stringify(classification.proposedSegments || []),
+        classification.proposedPathDisplay || 'مسار مقترح جديد',
+        JSON.stringify(classification.extractedMetadata || {}),
+        classification.reason,
+      ],
+    );
+    const proposalId = Number(propInsert?.lastInsertRowid ?? propInsert?.meta?.last_row_id ?? 0);
+
+    await recordContentManagerAudit(db, {
+      actorId: from?.id ?? null,
+      actorRole: 'ai_classifier',
+      action: 'ai_content.proposal_queued',
+      targetType: 'structure_proposal',
+      targetId: proposalId,
+      details: {
+        jobId,
+        originalFilename: descriptor.originalFilename,
+        proposedPath: classification.proposedPathDisplay,
+        reason: classification.reason,
+      },
+    });
+
+    await sendOwnerApprovalNotification(db, bot, env, {
+      job: {
+        id: jobId,
+        batchId: batchContext.batch_id,
+        originalFilename: descriptor.originalFilename,
+        detectedType: descriptor.detectedType,
+        caption: descriptor.caption,
+      },
+      proposal: {
+        id: proposalId,
+        proposedPathDisplay: classification.proposedPathDisplay,
+        reason: classification.reason,
+      },
+      classification,
+    });
+
+    return {
+      ok: true,
+      status: 'pending_approval',
+      jobId,
+      proposalId,
+      batchId: batchContext.batch_id,
+      sequenceNo: batchContext.sequence_no,
+      cleanTitle: classification.cleanTitle,
+      proposedPath: classification.proposedPathDisplay,
+      reason: classification.reason,
+    };
+  } catch (err) {
+    const errMsg = String(err?.message || err).slice(0, 400);
+    await run(
+      db,
+      `UPDATE ingestion_jobs
+       SET status = 'failed',
+           error_message = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [errMsg, jobId],
+    ).catch(() => {});
+
+    await recordContentManagerAudit(db, {
+      actorId: from?.id ?? null,
+      actorRole: 'system',
+      action: 'ai_content.ingestion_failed',
+      targetType: 'ingestion_job',
+      targetId: jobId,
+      details: { error: errMsg },
+    });
+
+    return {
+      ok: false,
+      status: 'failed',
+      jobId,
+      error: errMsg,
+    };
+  }
+}
+
+/**
+ * Process a batch of Telegram messages/posts sequentially in their exact arrival order.
+ */
+export async function ingestTelegramBatch({ db, bot = null, env = {}, messages = [] }) {
+  const results = [];
+  for (const msg of messages) {
+    const res = await ingestTelegramAcademicMessage({
+      db,
+      bot,
+      env,
+      message: msg,
+      notifyOwnerChatOnAutoInsert: false,
+    });
+    results.push(res);
+  }
+  return results;
+}
+
+/**
+ * Execute an explicit Owner decision on a pending approval job / proposal.
+ *
+ * Actions:
+ *   - `approve_create`: Owner authorizes creating the proposed hierarchy path and inserting the file.
+ *   - `approve_batch_create`: Owner authorizes creating the proposed hierarchy path and inserting all pending files in the same batch (or with the same proposed path).
+ *   - `route_existing`: Owner selects an existing `targetFolderId` and inserts the file without creating new structure.
+ *   - `postpone`: Owner postpones the decision.
+ *   - `reject`: Owner rejects the resource.
+ */
+export async function executeOwnerApprovalDecision(
+  db,
+  bot,
+  env,
+  { ownerId, jobId, action, targetFolderId = null },
+) {
+  await ensureContentManagerSchema(db);
+  // Enforce strict Owner authorization
+  await assertOwnerStructureAuthorization(db, ownerId, env, {
+    operation: `owner_decision:${action}`,
+    actorRole: 'owner',
+    target: jobId,
+  });
+
+  const jobRow = await get(
+    db,
+    `SELECT id, batch_id, file_id, original_filename, detected_type, clean_title, extracted_metadata, status
+     FROM ingestion_jobs WHERE id = ?`,
+    [Number(jobId)],
+  );
+  if (!jobRow) {
+    return { ok: false, text: '⚠️ مهمة الاستيعاب غير موجودة.' };
+  }
+
+  const [id, batchId, fileId, originalFilename, detectedType, cleanTitle, rawMeta] = jobRow;
+  let extractedMetadata = {};
+  try {
+    extractedMetadata = rawMeta ? JSON.parse(rawMeta) : {};
+  } catch {
+    extractedMetadata = {};
+  }
+
+  const propRow = await get(
+    db,
+    `SELECT id, closest_parent_id, proposed_path_json, proposed_path_display
+     FROM structure_proposals WHERE job_id = ? ORDER BY id DESC LIMIT 1`,
+    [Number(id)],
+  );
+
+  if (action === 'postpone') {
+    await run(
+      db,
+      "UPDATE ingestion_jobs SET status = 'pending_approval', status_reason = 'postponed_by_owner', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      [Number(id)],
+    );
+    if (propRow) {
+      await run(
+        db,
+        "UPDATE structure_proposals SET status = 'postponed', decided_by = ?, decided_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [Number(ownerId), Number(propRow[0])],
+      );
+    }
+    await recordContentManagerAudit(db, {
+      actorId: Number(ownerId),
+      actorRole: 'owner',
+      action: 'owner_structure.postpone',
+      targetType: 'ingestion_job',
+      targetId: id,
+    });
+    return { ok: true, status: 'postponed', text: `⏳ تم تأجيل البت في الملف (#${id}): <b>${esc(cleanTitle || originalFilename)}</b>.` };
+  }
+
+  if (action === 'reject') {
+    await run(
+      db,
+      "UPDATE ingestion_jobs SET status = 'rejected', status_reason = 'rejected_by_owner', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      [Number(id)],
+    );
+    if (propRow) {
+      await run(
+        db,
+        "UPDATE structure_proposals SET status = 'rejected', decided_by = ?, decided_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [Number(ownerId), Number(propRow[0])],
+      );
+    }
+    await recordContentManagerAudit(db, {
+      actorId: Number(ownerId),
+      actorRole: 'owner',
+      action: 'owner_structure.reject',
+      targetType: 'ingestion_job',
+      targetId: id,
+    });
+    return { ok: true, status: 'rejected', text: `❌ تم رفض استيعاب الملف (#${id}): <b>${esc(cleanTitle || originalFilename)}</b>.` };
+  }
+
+  if (action === 'route_existing') {
+    const fid = Number(targetFolderId);
+    const folderRow = await get(db, 'SELECT id, name FROM folders WHERE id = ?', [fid]);
+    if (!folderRow) {
+      return { ok: false, text: '⚠️ القسم المختار غير موجود.' };
+    }
+    const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
+      jobId: id,
+      folderId: fid,
+      cleanTitle: cleanTitle || originalFilename || 'مورد أكاديمي',
+      fileId,
+      detectedType,
+      originalFilename,
+      extractedMetadata,
+      actorId: Number(ownerId),
+      sourceType: 'owner_approved',
+    });
+    if (propRow) {
+      await run(
+        db,
+        "UPDATE structure_proposals SET status = 'routed_existing', decided_by = ?, decided_at = CURRENT_TIMESTAMP, created_folder_id = ? WHERE id = ?",
+        [Number(ownerId), fid, Number(propRow[0])],
+      );
+    }
+    return {
+      ok: true,
+      status: 'inserted',
+      folderId: fid,
+      contentId: inserted.contentId,
+      text:
+        `✅ <b>تم توجيه وإدراج الملف في القسم الموجود بنجاح!</b>\n\n` +
+        `📄 <b>${esc(cleanTitle || originalFilename)}</b>\n` +
+        `📂 القسم: <b>${esc(folderRow[1])}</b> (#${fid})`,
+    };
+  }
+
+  if (action === 'approve_create' || action === 'approve_batch_create') {
+    const closestParentId = propRow ? Number(propRow[1] || 0) : 0;
+    let segments = [];
+    try {
+      segments = propRow ? JSON.parse(propRow[2] || '[]') : [];
+    } catch {
+      segments = [];
+    }
+    if (!segments.length) {
+      segments = [{ name: extractedMetadata.subject || 'قسم معتمد', nodeType: 'subject' }];
+    }
+
+    const created = await ownerCreateAcademicHierarchyChain(db, env, {
+      ownerId: Number(ownerId),
+      actorRole: 'owner',
+      parentFolderId: closestParentId,
+      segments,
+    });
+
+    const leafFolderId = created.leafFolderId;
+    const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
+      jobId: id,
+      folderId: leafFolderId,
+      cleanTitle: cleanTitle || originalFilename || 'مورد أكاديمي',
+      fileId,
+      detectedType,
+      originalFilename,
+      extractedMetadata,
+      actorId: Number(ownerId),
+      sourceType: 'owner_approved',
+    });
+
+    if (propRow) {
+      await run(
+        db,
+        "UPDATE structure_proposals SET status = 'approved', decided_by = ?, decided_at = CURRENT_TIMESTAMP, created_folder_id = ? WHERE id = ?",
+        [Number(ownerId), leafFolderId, Number(propRow[0])],
+      );
+    }
+
+    let batchInsertedCount = 1;
+    if (action === 'approve_batch_create') {
+      // Find all other pending jobs in the same batch (or with the same proposed path) in sequential order
+      const siblingJobs = await all(
+        db,
+        `SELECT id, file_id, original_filename, detected_type, clean_title, extracted_metadata
+         FROM ingestion_jobs
+         WHERE batch_id = ? AND status = 'pending_approval' AND id != ?
+         ORDER BY sequence_no ASC, id ASC`,
+        [String(batchId), Number(id)],
+      );
+      for (const sJob of siblingJobs) {
+        let sMeta = {};
+        try {
+          sMeta = sJob[5] ? JSON.parse(sJob[5]) : {};
+        } catch {
+          sMeta = {};
+        }
+        await insertAndArchiveClassifiedResource(db, bot, env, {
+          jobId: Number(sJob[0]),
+          folderId: leafFolderId,
+          cleanTitle: sJob[4] || sJob[2] || 'مورد أكاديمي',
+          fileId: sJob[1],
+          detectedType: sJob[3],
+          originalFilename: sJob[2],
+          extractedMetadata: sMeta,
+          actorId: Number(ownerId),
+          sourceType: 'owner_approved',
+        });
+        await run(
+          db,
+          "UPDATE structure_proposals SET status = 'approved', decided_by = ?, decided_at = CURRENT_TIMESTAMP, created_folder_id = ? WHERE job_id = ?",
+          [Number(ownerId), leafFolderId, Number(sJob[0])],
+        ).catch(() => {});
+        batchInsertedCount += 1;
+      }
+    }
+
+    const pathDisplay = propRow?.[3] || segments.map((s) => s.name).join(' / ');
+    return {
+      ok: true,
+      status: 'inserted',
+      folderId: leafFolderId,
+      contentId: inserted.contentId,
+      batchInsertedCount,
+      text:
+        `✅ <b>تم اعتماد إنشاء المسار الأكاديمي وإدراج ${batchInsertedCount > 1 ? `الدفعة (${batchInsertedCount} ملفات)` : 'الملف'} وأرشفتها بنجاح!</b>\n\n` +
+        `🧭 المسار المعتمد: <code>${esc(pathDisplay)}</code> (#${leafFolderId})\n` +
+        `📄 المورد: <b>${esc(cleanTitle || originalFilename)}</b>`,
+    };
+  }
+
+  return { ok: false, text: '⚠️ إجراء غير معروف.' };
+}
+
+/**
+ * Retry failed ingestion jobs (`status = 'failed'`).
+ */
+export async function retryFailedIngestionJobs(db, bot, env, { ownerId, jobId = null }) {
+  await assertOwnerStructureAuthorization(db, ownerId, env, {
+    operation: 'retry_failed_jobs',
+    actorRole: 'owner',
+  });
+  await ensureContentManagerSchema(db);
+
+  const collegeId = String(env?.COLLEGE_ID || 'default');
+  const rows = jobId
+    ? await all(
+        db,
+        "SELECT id, file_id, file_unique_id, original_filename, detected_type, mime_type, file_size, caption, batch_id FROM ingestion_jobs WHERE id = ? AND status = 'failed'",
+        [Number(jobId)],
+      )
+    : await all(
+        db,
+        "SELECT id, file_id, file_unique_id, original_filename, detected_type, mime_type, file_size, caption, batch_id FROM ingestion_jobs WHERE college_id = ? AND status = 'failed' ORDER BY id ASC LIMIT 25",
+        [collegeId],
+      );
+
+  let retried = 0;
+  let inserted = 0;
+  let queuedForApproval = 0;
+
+  for (const row of rows) {
+    const [id, fileId, fileUniqueId, originalFilename, detectedType, mimeType, fileSize, caption, batchId] = row;
+    retried += 1;
+    await run(db, 'UPDATE ingestion_jobs SET attempts = attempts + 1 WHERE id = ?', [Number(id)]);
+
+    const descriptor = {
+      fileId,
+      fileUniqueId,
+      originalFilename: originalFilename || 'مورد أكاديمي',
+      detectedType: detectedType || 'doc',
+      telegramStorageType: toStorageFileType(detectedType),
+      mimeType,
+      fileSize,
+      caption: caption || '',
+      text: detectedType === 'text' ? fileId : '',
+      forwardChatTitle: '',
+      mediaGroupId: null,
+    };
+
+    try {
+      const classification = await classifyAcademicResource({
+        db,
+        env,
+        bot,
+        descriptor,
+      });
+
+      if (classification.status === 'matched' && classification.matchedFolderId) {
+        await insertAndArchiveClassifiedResource(db, bot, env, {
+          jobId: Number(id),
+          folderId: classification.matchedFolderId,
+          cleanTitle: classification.cleanTitle,
+          fileId,
+          detectedType,
+          originalFilename,
+          extractedMetadata: classification.extractedMetadata,
+          actorId: Number(ownerId),
+          sourceType: 'ai_auto',
+        });
+        inserted += 1;
+      } else {
+        await run(
+          db,
+          "UPDATE ingestion_jobs SET status = 'pending_approval', status_reason = ?, clean_title = ?, error_message = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+          [classification.reason, classification.cleanTitle, Number(id)],
+        );
+        await run(
+          db,
+          `INSERT INTO structure_proposals (
+            college_id, job_id, batch_id, closest_parent_id, proposed_path_json,
+            proposed_path_display, extracted_info_json, reason, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+          [
+            collegeId,
+            Number(id),
+            String(batchId || 'retry'),
+            Number(classification.closestParentId || 0),
+            JSON.stringify(classification.proposedSegments || []),
+            classification.proposedPathDisplay || 'مسار مقترح جديد',
+            JSON.stringify(classification.extractedMetadata || {}),
+            classification.reason,
+          ],
+        );
+        queuedForApproval += 1;
+      }
+    } catch (err) {
+      await run(
+        db,
+        'UPDATE ingestion_jobs SET error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+        [String(err?.message || err).slice(0, 400), Number(id)],
+      ).catch(() => {});
+    }
+  }
+
+  return {
+    ok: true,
+    retried,
+    inserted,
+    queuedForApproval,
+    text:
+      `🔄 <b>اكتملت إعادة محاولة المهام الفاشلة</b>\n\n` +
+      `• إجمالي المحاولات: <b>${retried}</b>\n` +
+      `• تم إدراجها تلقائياً: <b>${inserted}</b>\n` +
+      `• حُوّلت لطابور الموافقة: <b>${queuedForApproval}</b>`,
+  };
+}
