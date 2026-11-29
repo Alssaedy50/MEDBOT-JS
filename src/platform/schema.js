@@ -62,6 +62,10 @@ export const PLATFORM_CONTROL_TABLES_SQL = [
   `CREATE INDEX IF NOT EXISTS idx_platform_audit_created ON platform_audit_log(created_at DESC)`,
 ];
 
+export const PLATFORM_CONTROL_SCHEMA_SQL = PLATFORM_CONTROL_TABLES_SQL.map(
+  (stmt) => `${stmt.trim().replace(/;$/, '')};`,
+).join('\n\n');
+
 const initializedPlatformDbs = new WeakSet();
 
 export async function ensurePlatformSchema(db) {

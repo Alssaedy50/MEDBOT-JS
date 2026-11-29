@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execSync, spawnSync } from 'node:child_process';
 import { PLATFORM_CONTROL_SCHEMA_SQL } from '../src/platform/schema.js';
+import { CONTENT_MANAGER_SCHEMA_STATEMENTS } from '../src/contentManager/schema.js';
 
 const root = process.cwd();
 const wranglerPath = path.join(root, 'wrangler.jsonc');
@@ -59,6 +60,7 @@ function buildWranglerConfig(d1Id) {
     name: 'medbot-js',
     main: 'src/worker.js',
     compatibility_date: '2024-11-01',
+    compatibility_flags: ['nodejs_compat'],
     workers_dev: true,
     d1_databases: [
       {
@@ -212,11 +214,12 @@ async function main() {
   // 3. Write clean wrangler.jsonc with real D1 UUID (Cloudflare free-tier compatible, no R2 dependency)
   fs.writeFileSync(wranglerPath, buildWranglerConfig(d1Id), 'utf8');
 
-  // 4. Generate and apply D1 schema + Multi-College Platform Control Plane schema
-  console.log('> Generating and applying D1 schema v18 + Multi-College Platform Control Plane schema...');
+  // 4. Generate and apply D1 schema + Multi-College Platform + AI Content Manager schema
+  console.log('> Generating and applying D1 schema v18 + AI Content Manager schema...');
   execSync('node scripts/d1-apply-schema.mjs --output ./artifacts/d1-schema.sql --force', { stdio: 'inherit', cwd: root });
   if (fs.existsSync(schemaFile)) {
-    const rawSql = `${fs.readFileSync(schemaFile, 'utf8')}\n\n${PLATFORM_CONTROL_SCHEMA_SQL}`;
+    const cmSql = CONTENT_MANAGER_SCHEMA_STATEMENTS.map((s) => `${s.trim().replace(/;$/, '')};`).join('\n\n');
+    const rawSql = `${fs.readFileSync(schemaFile, 'utf8')}\n\n${PLATFORM_CONTROL_SCHEMA_SQL}\n\n${cmSql}`;
     const remoteSql = rawSql
       .split('\n')
       .filter((line) => !/^\s*PRAGMA\b/i.test(line) && !/^\s*--/.test(line) && line.trim())

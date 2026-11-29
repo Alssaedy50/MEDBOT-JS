@@ -646,3 +646,40 @@ test('6. Retry Engine recovers failed processing jobs', async () => {
   const files = await getFiles(db, lectures);
   assert.equal(files.length, 1);
 });
+
+test('7. Cloudflare Worker bundle graph has zero static node:* imports and valid deploy schema exports', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { PLATFORM_CONTROL_SCHEMA_SQL } = await import('../src/platform/schema.js');
+  assert.ok(typeof PLATFORM_CONTROL_SCHEMA_SQL === 'string' && PLATFORM_CONTROL_SCHEMA_SQL.includes('platform_colleges'));
+
+  // Walk transitive relative imports starting from src/worker.js
+  const rootDir = process.cwd();
+  const visited = new Set();
+  const queue = [path.join(rootDir, 'src', 'worker.js')];
+
+  while (queue.length > 0) {
+    const file = queue.shift();
+    if (visited.has(file) || !fs.existsSync(file)) continue;
+    visited.add(file);
+    const code = fs.readFileSync(file, 'utf8');
+
+    // Ensure no static `import ... from 'node:...'` exists in Worker graph
+    const staticNodeImport = code.match(/^\s*import\s+[^;]*from\s+['"]node:[^'"]+['"]/m);
+    assert.equal(
+      staticNodeImport,
+      null,
+      `Cloudflare Worker module ${path.relative(rootDir, file)} must not contain static node:* import: ${staticNodeImport?.[0] || ''}`,
+    );
+
+    const importRegex = /from\s+['"](\.[^'"]+)['"]/g;
+    let m;
+    while ((m = importRegex.exec(code)) !== null) {
+      const resolved = path.resolve(path.dirname(file), m[1]);
+      if (!visited.has(resolved)) queue.push(resolved);
+    }
+  }
+
+  assert.ok(visited.size >= 15, 'Should inspect full transitive Worker dependency graph');
+});
+

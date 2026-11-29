@@ -3,6 +3,7 @@
   "name": "medbot-js",
   "main": "src/worker.js",
   "compatibility_date": "2024-11-01",
+  "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
 
   // Phase 1 intentionally declares the D1 boundary but does not migrate

@@ -609,6 +609,13 @@ async function dispatchTelegramUpdate(update, { env }) {
           'resources', 'library:', 'folder:', 'search', 'assistant', 'news',
           'contributions', 'contribute', 'contrib_folder:', 'my_contributions',
           'topics', 'topic:', 'contact', 'about', 'account', 'language', 'lang_set:', 'pf_',
+          'admin_contribs', 'admin_cview:', 'admin_cok:', 'admin_cno:',
+          'admin_msgs', 'admin_mview:', 'admin_mrep:', 'admin_mdone:',
+          'admin_news', 'admin_nnew', 'admin_nview:', 'admin_npub:', 'admin_nhide:', 'admin_ndel:',
+          'admin_notify', 'admin_not_aud:',
+          'admin_topics', 'admin_tnew', 'admin_tview:', 'admin_ttoggle:', 'admin_tdel:',
+          'admin_set', 'admin_sedit:', 'admin_vis', 'admin_vtoggle:',
+          'admin_admins', 'admin_add', 'admin_arev:', 'admin_runtime',
         ];
         if (disabledPrefixes.some((p) => ctx.data === p || ctx.data.startsWith(p))) {
           const cmHome = await buildContentManagerHome(ctx.db, ctx.from, env);
@@ -1655,6 +1662,7 @@ export default {
       }
       return json({
         ok: Boolean(env.DB) && !d1Error,
+        mode: isDedicatedContentManagerMode(env) ? 'dedicated_ai_content_manager' : 'legacy_student_bot',
         bot_token_configured: Boolean(env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN),
         webhook_secret_configured: Boolean(env.TELEGRAM_WEBHOOK_SECRET),
         admin_id_configured: Boolean(env.ADMIN_ID),
