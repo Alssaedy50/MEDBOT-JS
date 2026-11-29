@@ -115,7 +115,7 @@ export async function buildContentManagerHome(db, user, env = {}) {
     `• ⚠️ مهام فاشلة: <b>${stats.failed}</b>`,
     `• 📁 الأقسام الأكاديمية المعتمدة: <b>${stats.totalFolders}</b>`,
     '',
-    '💡 <b>طريقة العمل:</b> أرسل أو وجّه أي دفعة ملفات (PDF، Word، PowerPoint، صور، صوتيات، فيديوهات) إلى قناة الإدخال أو إلى هذه المحادثة مباشرةً ليتم فرزها وإدراجها وأرشفتها تلقائياً.',
+    '💡 <b>طريقة العمل:</b> وجّه (Forward) أي ملفات أو دفعات من <b>أي قناة</b> (حتى لو لم يكن البوت مشرفاً فيها) إلى هذه المحادثة مباشرةً أو إلى قناة الإدخال الخاصة بالبوت ليتم فرزها وإدراجها وأرشفتها تلقائياً.',
   ].join('\n');
 
   const rows = [
@@ -134,7 +134,7 @@ export async function buildContentManagerHome(db, user, env = {}) {
       btn(`⚠️ المهام الفاشلة (${stats.failed})`, 'cm_failed'),
     ],
     [
-      btn('📥 قنوات الإدخال والأرشيف', 'cm_channels'),
+      btn('📥 قنوات الإدخال والاستقبال', 'cm_channels'),
       btn('🤖 مزودو الذكاء الاصطناعي', 'cm_ai'),
     ],
     [
@@ -215,6 +215,7 @@ export async function buildAutoInsertedScreen(db, user, env = {}) {
   ];
 
   const btnRows = [];
+  const seenFolderIds = new Set();
   if (!rows.length) {
     lines.push('لا توجد موارد مُدرجة تلقائياً بعد. أرسل أو وجّه ملفاتك إلى قناة الإدخال أو المحادثة للبدء.');
   } else {
@@ -224,7 +225,8 @@ export async function buildAutoInsertedScreen(db, user, env = {}) {
         `• <b>#${id}</b> [${esc(dtype)}] <b>${esc(title || origName)}</b>\n` +
           `  📂 القسم: ${esc(fname || `#${fid}`)} ${arcBadge}`,
       );
-      if (fid) {
+      if (fid && !seenFolderIds.has(Number(fid))) {
+        seenFolderIds.add(Number(fid));
         btnRows.push([
           btn(`📂 فتح قسم: ${String(fname || fid).slice(0, 26)}`, `admin_folder:${fid}`),
         ]);
@@ -473,16 +475,18 @@ export async function buildChannelsConfigScreen(db, user, env = {}) {
   const isStrict = String(strictRow?.[0] ?? '0') === '1';
 
   const lines = [
-    '📥 <b>إعدادات قنوات الإدخال وقناة الأرشيف</b>',
+    '📥 <b>إعدادات قنوات الإدخال واستقبال الداتا</b>',
     '━━━━━━━━━━━━━━━━━━',
     `📡 <b>قناة الإدخال الرئيسية:</b> <code>${esc(stats.inputChannel)}</code>`,
-    `🗄 <b>قناة الأرشيف (بالتفاصيل المخفية):</b> <code>${esc(stats.archiveChannel)}</code>`,
-    `🌐 <b>وضع استقبال القنوات والمجموعات:</b> ${isStrict ? '🔒 القنوات المحددة في القائمة فقط' : '✅ مفتوح لأي قناة/مجموعة يُضاف إليها البوت + محادثة المالك'}`,
+    `🗄 <b>قناة الأرشيف (مفصولة للأرشفة فقط):</b> <code>${esc(stats.archiveChannel)}</code>`,
+    `🌐 <b>وضع الاستقبال:</b> ${isStrict ? '🔒 القنوات المسجلة + التحويل المباشر للبوت فقط' : '✅ مفتوح لأي قناة إدخال + التحويل المباشر من أي قناة خارجية'}`,
     '',
-    '📋 <b>القنوات والمجموعات المسجلة:</b>',
+    '💡 <i>يمكنك توجيه (Forward) الداتا من أي قناة خارجية حتى لو لم يكن البوت مشرفاً فيها إلى البوت مباشرةً أو إلى قناة الإدخال، بينما تبقى قناة الأرشيف مفصولة للأرشفة والنسخ الاحتياطي فقط.</i>',
+    '',
+    '📋 <b>قنوات الإدخال المسجلة:</b>',
     sources.length
       ? sources.map(([cid, title, en]) => `• <code>${esc(cid)}</code> ${title ? `(${esc(title)})` : ''} — ${en ? '✅' : '⏸'}`).join('\n')
-      : '• يتم الاستقبال تلقائياً من أي قناة أو مجموعة يُضاف إليها البوت (أو اكتب <code>/connect_input</code> داخل أي قناة لربطها).',
+      : '• وجّه أي ملفات من أي قناة مباشرةً إلى البوت، أو اكتب <code>/connect_input</code> داخل قناة الإدخال المخصصة.',
   ];
 
   return {
@@ -495,7 +499,6 @@ export async function buildChannelsConfigScreen(db, user, env = {}) {
           'cm_toggle_strict_input',
         ),
       ],
-      [btn('🗄 إعدادات قناة الأرشيف والاسترداد', 'admin_archive')],
       [btn('⬅️ لوحة التحكم الرئيسية', 'cm_home')],
     ]),
   };

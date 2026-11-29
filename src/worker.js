@@ -76,8 +76,9 @@ import {
   buildWorkerAdminUser,
   applyWorkerAdminRole,
   toggleWorkerAdminPermission,
+  deleteWorkerAdmin,
 } from './telegram/workerAdmin.js';
-import { ensureConfiguredAdmin } from './db/d1/admins.js';
+import { ensureConfiguredAdmin, hasPermission } from './db/d1/admins.js';
 import { D1_SCHEMA_STATEMENTS } from './db/d1/migrations.js';
 import {
   extractFirstUrlFromMessage,
@@ -468,12 +469,19 @@ async function dispatchTelegramUpdate(update, { env }) {
       }
 
       if (ctx.data.startsWith('du_')) {
-        if (!isChannelAction && !(await isWorkerAdminOrOwner(ctx.db, ctx.from?.id, env))) {
-          await ctx.answer();
-          return ctx.editMessageText('🔒 هذه الأداة مخصصة للمالك والمشرفين المعتمدين فقط.', {
-            reply_markup: { inline_keyboard: [[{ text: '🏠 الرئيسية', callback_data: 'home' }]] },
-            parse_mode: 'HTML',
-          });
+        if (!isChannelAction) {
+          const isOwnerCaller = await isStrictPlatformOwner(ctx.db, ctx.from?.id, env);
+          const canUpload =
+            isOwnerCaller ||
+            (await hasPermission(ctx.db, ctx.from?.id, 'can_content')) ||
+            (await hasPermission(ctx.db, ctx.from?.id, 'can_folders'));
+          if (!canUpload) {
+            await ctx.answer();
+            return ctx.editMessageText('🔒 هذه الأداة مخصصة للمالك أو المشرفين المخوّلين بإدارة المحتوى فقط.', {
+              reply_markup: { inline_keyboard: [[{ text: '🏠 الرئيسية', callback_data: 'home' }]] },
+              parse_mode: 'HTML',
+            });
+          }
         }
         return handleDualUploadCallback(ctx, ctx.data, bot, env);
       }
@@ -562,6 +570,34 @@ async function dispatchTelegramUpdate(update, { env }) {
       }
 
       // --- Admin Dashboard & Tools (Strict Owner/Admin Separation) ---
+      const denyOwnerOnly = async () => {
+        await ctx.answer();
+        return ctx.editMessageText('🔒 هذه الأداة مخصصة لمالك المنصة فقط.', {
+          reply_markup: {
+            inline_keyboard: [[{ text: '⬅️ لوحة الإدارة', callback_data: 'admin' }, { text: '🏠 الرئيسية', callback_data: 'home' }]],
+          },
+          parse_mode: 'HTML',
+        });
+      };
+      const requireStrictOwner = async () => isStrictPlatformOwner(ctx.db, ctx.from?.id, env);
+      const requireAdminPerm = async (keys) => {
+        if (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env)) return true;
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) {
+          if (await hasPermission(ctx.db, ctx.from?.id, k)) return true;
+        }
+        return false;
+      };
+      const denyAdminPerm = async () => {
+        await ctx.answer();
+        return ctx.editMessageText('🔒 لا تملك الصلاحية اللازمة لتنفيذ هذا الإجراء.', {
+          reply_markup: {
+            inline_keyboard: [[{ text: '⬅️ لوحة الإدارة', callback_data: 'admin' }, { text: '🏠 الرئيسية', callback_data: 'home' }]],
+          },
+          parse_mode: 'HTML',
+        });
+      };
+
       if (ctx.data === 'admin' || ctx.data.startsWith('admin_')) {
         await ensureConfiguredAdmin(ctx.db, env.ADMIN_ID, ctx.from.id === Number(env.ADMIN_ID) ? ctx.from.username : null).catch(() => {});
         if (!(await isWorkerAdminOrOwner(ctx.db, ctx.from?.id, env))) {
@@ -578,6 +614,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_runtime') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         const channel = await resolveWorkerArchiveChannelAsync(ctx.db, env);
         await ctx.answer();
         return ctx.editMessageText(
@@ -605,6 +642,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_fnew:')) {
+        if (!(await requireAdminPerm('can_folders'))) return denyAdminPerm();
         const pid = Number(ctx.data.split(':')[1]) || 0;
         ctx.userData.admin_folder_new_parent = pid;
         await ctx.answer();
@@ -617,6 +655,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         );
       }
       if (ctx.data.startsWith('admin_ftype:')) {
+        if (!(await requireAdminPerm('can_folders'))) return denyAdminPerm();
         const parts = ctx.data.split(':');
         const pid = Number(parts[1]) || 0;
         const nodeType = parts[2] || 'general';
@@ -628,6 +667,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_frename:')) {
+        if (!(await requireAdminPerm('can_folders'))) return denyAdminPerm();
         const fid = Number(ctx.data.split(':')[1]);
         ctx.userData.admin_folder_rename = fid;
         await ctx.answer();
@@ -637,6 +677,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         });
       }
       if (ctx.data.startsWith('admin_fcontrib:')) {
+        if (!(await requireAdminPerm('can_folders'))) return denyAdminPerm();
         const fid = Number(ctx.data.split(':')[1]);
         await toggleWorkerFolderContributions(ctx.db, ctx.from, fid);
         const menu = await buildWorkerAdminFolders(ctx.db, ctx.from, fid);
@@ -644,6 +685,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_fdel:')) {
+        if (!(await requireAdminPerm('can_folders'))) return denyAdminPerm();
         const fid = Number(ctx.data.split(':')[1]);
         const del = await deleteWorkerFolder(ctx.db, ctx.from, fid);
         const menu = await buildWorkerAdminFolders(ctx.db, ctx.from, del.parentId || 0);
@@ -651,6 +693,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(`${del.text}\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_fupload:')) {
+        if (!(await requireAdminPerm(['can_content', 'can_folders']))) return denyAdminPerm();
         const fid = Number(ctx.data.split(':')[1]);
         ctx.userData.admin_upload_folder = fid;
         await ctx.answer();
@@ -663,12 +706,14 @@ async function dispatchTelegramUpdate(update, { env }) {
         );
       }
       if (ctx.data.startsWith('admin_ffile:')) {
+        if (!(await requireAdminPerm(['can_content', 'can_folders']))) return denyAdminPerm();
         const cid = Number(ctx.data.split(':')[1]);
         const menu = await buildWorkerAdminFile(ctx.db, ctx.from, cid);
         await ctx.answer();
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_fdel_file:')) {
+        if (!(await requireAdminPerm(['can_content', 'can_folders']))) return denyAdminPerm();
         const parts = ctx.data.split(':');
         const cid = Number(parts[1]);
         const fid = Number(parts[2]) || 0;
@@ -678,18 +723,21 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(`✅ تم حذف الملف.\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
 
-      // Admin Archive & Cloud Disaster Recovery
+      // Admin Archive & Cloud Disaster Recovery (STRICT OWNER-ONLY)
       if (ctx.data === 'admin_archive') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         const menu = await buildWorkerArchiveAdmin(ctx.db, ctx.from, env, bot);
         await ctx.answer();
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_archive_sync') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         await ctx.answer();
         const result = await syncWorkerArchiveAll(ctx.db, ctx.from, bot, env);
         return ctx.editMessageText(result.text, { reply_markup: result.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_archive_backup') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         await ctx.answer();
         try {
           const res = await publishWorkerCloudBackupToArchive(ctx.db, bot, env, { pin: true });
@@ -717,11 +765,13 @@ async function dispatchTelegramUpdate(update, { env }) {
         }
       }
       if (ctx.data === 'admin_archive_restore_auto') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         await ctx.answer();
         const result = await restoreWorkerFromArchiveChannelAuto(ctx.db, ctx.from, bot, env);
         return ctx.editMessageText(result.text, { reply_markup: result.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_archive_export_chat') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         await ctx.answer();
         try {
           await publishWorkerCloudBackupToArchive(ctx.db, bot, env, { targetChatId: ctx.from.id, pin: false });
@@ -734,6 +784,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         }
       }
       if (ctx.data === 'admin_archive_import') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         ctx.userData.admin_archive_import = true;
         await ctx.answer();
         return ctx.editMessageText(
@@ -748,10 +799,12 @@ async function dispatchTelegramUpdate(update, { env }) {
         );
       }
       if (ctx.data === 'admin_archive_set_channel') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         ctx.userData.admin_archive_set_channel = true;
         await ctx.answer();
         return ctx.editMessageText(
           `⚙️ <b>ربط أو تغيير قناة الأرشيف والطوارئ</b>\n\n` +
+          `قناة الأرشيف مفصولة تماماً عن قناة الإدخال وتُستخدم للأرشفة والنسخ الاحتياطي فقط.\n` +
           `تأكد أولاً من إضافة البوت كمشرف (<b>Admin</b>) داخل القناة، ثم اختر إحدى الطرق التالية:\n` +
           `• أرسل معرّف القناة العام مثل: <code>@my_archive_channel</code> أو رابطها <code>https://t.me/...</code>\n` +
           `• أو أرسل المعرّف الرقمي للقناة السرية مثل: <code>-1001234567890</code>\n` +
@@ -776,6 +829,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_preview_contrib:')) {
+        if (!(await requireAdminPerm('can_contributions'))) return denyAdminPerm();
         const cid = Number(ctx.data.split(':')[1]);
         const row = await get(ctx.db, 'SELECT title, file_id, file_type FROM contributions WHERE id=?', [cid]);
         if (row) {
@@ -808,6 +862,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_msg_reply:')) {
+        if (!(await requireAdminPerm('can_messages'))) return denyAdminPerm();
         const mid = Number(ctx.data.split(':')[1]);
         ctx.userData.admin_msg_reply = mid;
         await ctx.answer();
@@ -817,6 +872,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         });
       }
       if (ctx.data.startsWith('admin_msg_close:')) {
+        if (!(await requireAdminPerm('can_messages'))) return denyAdminPerm();
         const mid = Number(ctx.data.split(':')[1]);
         await run(ctx.db, "UPDATE messages SET status='CLOSED', updated_at=CURRENT_TIMESTAMP WHERE id=?", [mid]);
         const menu = await buildWorkerMessages(ctx.db, ctx.from);
@@ -831,6 +887,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_news_new') {
+        if (!(await requireAdminPerm('can_news'))) return denyAdminPerm();
         ctx.userData.admin_news_new = true;
         await ctx.answer();
         return ctx.editMessageText('📰 <b>نشر خبر أو إعلان جديد للطلاب</b>\n\nاكتب عنوان الخبر في السطر الأول، وتفاصيل الخبر في الأسطر التالية:', {
@@ -851,6 +908,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_notify_all' || ctx.data === 'admin_notify_admins') {
+        if (!(await requireAdminPerm('can_notifications'))) return denyAdminPerm();
         ctx.userData.admin_notify_audience = ctx.data === 'admin_notify_admins' ? 'admins' : 'all';
         await ctx.answer();
         return ctx.editMessageText('🔔 <b>إرسال إشعار جماعي</b>\n\nاكتب نص الإشعار الذي سيتم بثه الآن:', {
@@ -866,6 +924,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_topic_new') {
+        if (!(await requireAdminPerm('can_topics'))) return denyAdminPerm();
         ctx.userData.admin_topic_new = true;
         await ctx.answer();
         return ctx.editMessageText('🧭 <b>إنشاء موضوع بحث جديد</b>\n\nاكتب اسم الموضوع في السطر الأول، ووصفه الاختياري في السطر الثاني:', {
@@ -887,6 +946,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_topic_pick:')) {
+        if (!(await requireAdminPerm('can_topics'))) return denyAdminPerm();
         const tid = Number(ctx.data.split(':')[1]);
         const menu = await buildWorkerTopicLinkPicker(ctx.db, ctx.from, tid);
         await ctx.answer();
@@ -910,13 +970,15 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
 
-      // Admin Settings & Visibility
+      // Admin Settings & Visibility (STRICT OWNER-ONLY)
       if (ctx.data === 'admin_settings') {
-        const menu = await buildWorkerSettingsAdmin(ctx.db, ctx.from);
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
+        const menu = await buildWorkerSettingsAdmin(ctx.db, ctx.from, env);
         await ctx.answer();
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_set_edit:')) {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         const key = ctx.data.split(':')[1];
         ctx.userData.admin_set_edit = key;
         await ctx.answer();
@@ -926,57 +988,78 @@ async function dispatchTelegramUpdate(update, { env }) {
         });
       }
       if (ctx.data === 'admin_vis') {
-        const menu = await buildWorkerVisibilityAdmin(ctx.db, ctx.from);
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
+        const menu = await buildWorkerVisibilityAdmin(ctx.db, ctx.from, env);
         await ctx.answer();
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_vis_toggle:')) {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         const feat = ctx.data.split(':')[1];
-        await toggleWorkerFeatureVisibility(ctx.db, ctx.from, feat);
-        const menu = await buildWorkerVisibilityAdmin(ctx.db, ctx.from);
+        await toggleWorkerFeatureVisibility(ctx.db, ctx.from, feat, env);
+        const menu = await buildWorkerVisibilityAdmin(ctx.db, ctx.from, env);
         await ctx.answer();
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
 
-      // Admin AI & Admins Management
+      // Admin AI & Admins Management (STRICT OWNER-ONLY)
       if (ctx.data === 'admin_ai') {
-        const menu = await buildWorkerAiAdmin(ctx.db, ctx.from);
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
+        const menu = await buildWorkerAiAdmin(ctx.db, ctx.from, env);
         await ctx.answer();
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_admins') {
-        const menu = await buildWorkerAdmins(ctx.db, ctx.from);
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
+        const menu = await buildWorkerAdmins(ctx.db, ctx.from, env);
         await ctx.answer();
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data === 'admin_add_new') {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         ctx.userData.admin_add_new = true;
         await ctx.answer();
-        return ctx.editMessageText('➕ <b>إضافة مشرف جديد</b>\n\nأرسل الرقم التعريفي (Telegram ID) للمشرف الجديد (أو @username إذا كان مسجلاً في البوت):', {
-          reply_markup: { inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'admin_admins' }]] },
-          parse_mode: 'HTML',
-        });
+        return ctx.editMessageText(
+          '➕ <b>إضافة مشرف جديد</b>\n\n' +
+          'أرسل الرقم التعريفي (Telegram ID) للمشرف الجديد، أو <code>@username</code> إذا كان مسجلاً في البوت، أو وجّه (Forward) أي رسالة منه إلى هنا مباشرةً:',
+          {
+            reply_markup: { inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'admin_admins' }]] },
+            parse_mode: 'HTML',
+          },
+        );
       }
       if (ctx.data.startsWith('admin_user:')) {
-        const menu = await buildWorkerAdminUser(ctx.db, ctx.from, Number(ctx.data.split(':')[1]));
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
+        const menu = await buildWorkerAdminUser(ctx.db, ctx.from, Number(ctx.data.split(':')[1]), env);
         await ctx.answer();
         return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_role:')) {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         const parts = ctx.data.split(':');
         const targetId = Number(parts[1]);
-        const result = await applyWorkerAdminRole(ctx.db, ctx.from, targetId, parts[2]);
-        const menu = await buildWorkerAdminUser(ctx.db, ctx.from, targetId);
+        const result = await applyWorkerAdminRole(ctx.db, ctx.from, targetId, parts[2], env);
+        const menu = await buildWorkerAdminUser(ctx.db, ctx.from, targetId, env);
         await ctx.answer();
         return ctx.editMessageText(`${result.text}\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.data.startsWith('admin_perm:')) {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
         const parts = ctx.data.split(':');
         const targetId = Number(parts[1]);
-        await toggleWorkerAdminPermission(ctx.db, ctx.from, targetId, parts[2]);
-        const menu = await buildWorkerAdminUser(ctx.db, ctx.from, targetId);
+        const result = await toggleWorkerAdminPermission(ctx.db, ctx.from, targetId, parts[2], env);
+        const menu = await buildWorkerAdminUser(ctx.db, ctx.from, targetId, env);
         await ctx.answer();
-        return ctx.editMessageText(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
+        const prefix = result?.ok === false && result?.text ? `${result.text}\n\n` : '';
+        return ctx.editMessageText(`${prefix}${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
+      }
+      if (ctx.data.startsWith('admin_del_admin:')) {
+        if (!(await requireStrictOwner())) return denyOwnerOnly();
+        const targetId = Number(ctx.data.split(':')[1]);
+        const result = await deleteWorkerAdmin(ctx.db, ctx.from, targetId, env);
+        const menu = await buildWorkerAdmins(ctx.db, ctx.from, env);
+        await ctx.answer();
+        return ctx.editMessageText(`${result.text}\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
 
       // --- Student Library Navigation ---
@@ -1021,9 +1104,12 @@ async function dispatchTelegramUpdate(update, { env }) {
         try {
           await sendMediaByType(bot, ctx.from.id, file.fileType, file.fileId, options);
         } catch {
-          const isAdminUser = await get(ctx.db, 'SELECT 1 FROM admins WHERE telegram_id=? AND role IN (?,?,?)', [Number(ctx.from.id), 'owner', 'admin', 'reviewer']).catch(() => null);
+          const canDeleteFile =
+            (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env)) ||
+            (await hasPermission(ctx.db, ctx.from?.id, 'can_content')) ||
+            (await hasPermission(ctx.db, ctx.from?.id, 'can_folders'));
           const errRows = [[{ text: '⬅️ رجوع للقسم', callback_data: `folder:${file.folderId}` }, { text: '🏠 الرئيسية', callback_data: 'home' }]];
-          if (isAdminUser) {
+          if (canDeleteFile) {
             errRows.unshift([{ text: '🗑 حذف هذا المورد التالف من القسم', callback_data: `admin_fdel_file:${file.id}:${file.folderId}` }]);
           }
           await ctx.reply(
@@ -1157,6 +1243,8 @@ async function dispatchTelegramUpdate(update, { env }) {
     }
 
     if (isAdminCaller) {
+      const isStrictOwner = await isStrictPlatformOwner(ctx.db, ctx.from?.id, env);
+
       if (ctx.userData?.admin_folder_new_parent !== undefined && ctx.userData?.admin_folder_new_parent !== null) {
         const pid = Number(ctx.userData.admin_folder_new_parent) || 0;
         const cleanName = String(ctx.text ?? '').trim();
@@ -1198,31 +1286,40 @@ async function dispatchTelegramUpdate(update, { env }) {
         const menu = await buildWorkerTopicsAdmin(ctx.db, ctx.from);
         return ctx.reply(`✅ تم إنشاء الموضوع.\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
-      if (ctx.userData?.admin_set_edit) {
+      if (ctx.userData?.admin_set_edit && isStrictOwner) {
         const key = ctx.userData.admin_set_edit;
         ctx.userData.admin_set_edit = null;
-        await saveWorkerSetting(ctx.db, ctx.from, key, ctx.text);
-        const menu = await buildWorkerSettingsAdmin(ctx.db, ctx.from);
+        await saveWorkerSetting(ctx.db, ctx.from, key, ctx.text, env);
+        const menu = await buildWorkerSettingsAdmin(ctx.db, ctx.from, env);
         return ctx.reply(`✅ تم حفظ الإعداد.\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
-      if (ctx.userData?.admin_add_new) {
+      if (ctx.userData?.admin_add_new && isStrictOwner) {
         ctx.userData.admin_add_new = false;
-        const res = await addWorkerNewAdmin(ctx.db, ctx.from, ctx.text);
-        const menu = await buildWorkerAdmins(ctx.db, ctx.from);
+        const res = await addWorkerNewAdmin(ctx.db, ctx.from, ctx.message || ctx.text, env);
+        const menu = await buildWorkerAdmins(ctx.db, ctx.from, env);
         return ctx.reply(`${res.text}\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
-      if (ctx.userData?.admin_archive_set_channel) {
+      if (ctx.userData?.admin_archive_set_channel && isStrictOwner) {
         ctx.userData.admin_archive_set_channel = false;
-        const res = await saveWorkerArchiveChannel(ctx.db, ctx.from, ctx.message || ctx.text, bot);
+        const res = await saveWorkerArchiveChannel(ctx.db, ctx.from, ctx.message || ctx.text, bot, env);
         const menu = await buildWorkerArchiveAdmin(ctx.db, ctx.from, env, bot);
         return ctx.reply(`${res.text}\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
-      if (ctx.userData?.admin_archive_import) {
-        const res = await importWorkerArchiveInput(ctx.db, ctx.from, ctx.message, bot);
+      if (ctx.userData?.admin_archive_import && isStrictOwner) {
+        const res = await importWorkerArchiveInput(ctx.db, ctx.from, ctx.message, bot, env);
         return ctx.reply(res.text, { reply_markup: res.reply_markup, parse_mode: 'HTML' });
       }
 
-      if (isDedicatedContentManagerMode(env)) {
+      // Owner: auto-ingest messages/posts forwarded from ANY external channel (even without bot admin membership)
+      // or direct links / batch headers via the AI Content Management Pipeline
+      const isBatchHeader = /^(?:#دفعة|#سياق|دفعة\s*:|سياق\s*:|batch\s*:)/i.test(String(ctx.text || '').trim());
+      if (
+        isStrictOwner &&
+        (isDedicatedContentManagerMode(env) ||
+          isForwardedMessage(ctx.message) ||
+          extractFirstUrlFromMessage(ctx.message) ||
+          isBatchHeader)
+      ) {
         const ing = await ingestTelegramAcademicMessage({
           db: ctx.db,
           bot,
@@ -1242,11 +1339,21 @@ async function dispatchTelegramUpdate(update, { env }) {
             parse_mode: 'HTML',
           });
         }
+        if (ing?.status === 'ignored_archive_self') {
+          return ctx.reply(
+            'ℹ️ هذا المنشور وارد من <b>قناة الأرشيف المفصولة</b>.\nقناة الأرشيف مخصصة للأرشفة والنسخ الاحتياطي فقط؛ لاسترداد محتواها افتح «🗄 أرشيف القناة ⬅️ 📥 استيراد من القناة».',
+            { parse_mode: 'HTML' },
+          );
+        }
         return null;
       }
 
-      // Direct-forward or link upload to Bot + Archive Channel (Legacy Wizard Mode)
-      if (isForwardedMessage(ctx.message) || extractFirstUrlFromMessage(ctx.message)) {
+      // Secondary admins with content/folder permissions can use the manual upload wizard for forwards/links
+      const canManualUpload =
+        !isStrictOwner &&
+        ((await hasPermission(ctx.db, ctx.from?.id, 'can_content')) ||
+          (await hasPermission(ctx.db, ctx.from?.id, 'can_folders')));
+      if (canManualUpload && (isForwardedMessage(ctx.message) || extractFirstUrlFromMessage(ctx.message))) {
         const channelTarget = await resolveWorkerArchiveChannelAsync(ctx.db, env);
         const wiz = await startInteractiveUploadWizard({
           bot,
@@ -1325,14 +1432,16 @@ async function dispatchTelegramUpdate(update, { env }) {
 
     const isAdminCaller = await isWorkerAdminOrOwner(ctx.db, ctx.from?.id, env);
     if (isAdminCaller) {
-      if (ctx.userData?.admin_archive_set_channel) {
+      const isStrictOwner = await isStrictPlatformOwner(ctx.db, ctx.from?.id, env);
+
+      if (ctx.userData?.admin_archive_set_channel && isStrictOwner) {
         ctx.userData.admin_archive_set_channel = false;
-        const res = await saveWorkerArchiveChannel(ctx.db, ctx.from, ctx.message, bot);
+        const res = await saveWorkerArchiveChannel(ctx.db, ctx.from, ctx.message, bot, env);
         const menu = await buildWorkerArchiveAdmin(ctx.db, ctx.from, env, bot);
         return ctx.reply(`${res.text}\n\n${menu.text}`, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
-      if (ctx.userData?.admin_archive_import) {
-        const res = await importWorkerArchiveInput(ctx.db, ctx.from, ctx.message, bot);
+      if (ctx.userData?.admin_archive_import && isStrictOwner) {
+        const res = await importWorkerArchiveInput(ctx.db, ctx.from, ctx.message, bot, env);
         return ctx.reply(res.text, { reply_markup: res.reply_markup, parse_mode: 'HTML' });
       }
       if (ctx.userData?.admin_upload_folder) {
@@ -1341,7 +1450,9 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.reply(result.text, { reply_markup: result.reply_markup, parse_mode: 'HTML' });
       }
 
-      if (isDedicatedContentManagerMode(env)) {
+      // Owner: automatically ingest any uploaded or forwarded media (including from ANY external channel
+      // where the bot is NOT an admin) via the AI Content Management Pipeline
+      if (isStrictOwner) {
         const ing = await ingestTelegramAcademicMessage({
           db: ctx.db,
           bot,
@@ -1355,27 +1466,39 @@ async function dispatchTelegramUpdate(update, { env }) {
             parse_mode: 'HTML',
           });
         }
+        if (ing?.status === 'ignored_archive_self') {
+          return ctx.reply(
+            'ℹ️ هذا الملف وارد من <b>قناة الأرشيف المفصولة</b>.\nلاسترداده إلى البوت افتح «🗄 أرشيف القناة ⬅️ 📥 استيراد من القناة».',
+            { parse_mode: 'HTML' },
+          );
+        }
         return null;
       }
 
-      const channelTarget = await resolveWorkerArchiveChannelAsync(ctx.db, env);
-      const wiz = await startInteractiveUploadWizard({
-        bot,
-        message: ctx.message,
-        channelTarget,
-        db: ctx.db,
-        env,
-      });
-      if (wiz.ok) {
-        const sent = await ctx.reply(wiz.summaryText, {
-          parse_mode: 'HTML',
-          reply_markup: wiz.replyMarkup,
+      // Secondary admins with content/folder permissions can use the manual upload wizard
+      const canManualUpload =
+        (await hasPermission(ctx.db, ctx.from?.id, 'can_content')) ||
+        (await hasPermission(ctx.db, ctx.from?.id, 'can_folders'));
+      if (canManualUpload) {
+        const channelTarget = await resolveWorkerArchiveChannelAsync(ctx.db, env);
+        const wiz = await startInteractiveUploadWizard({
+          bot,
+          message: ctx.message,
+          channelTarget,
+          db: ctx.db,
+          env,
         });
-        if (sent?.message_id && wiz.session) {
-          wiz.session.statusMessageId = sent.message_id;
-          await saveUploadSession(ctx.db, wiz.session);
+        if (wiz.ok) {
+          const sent = await ctx.reply(wiz.summaryText, {
+            parse_mode: 'HTML',
+            reply_markup: wiz.replyMarkup,
+          });
+          if (sent?.message_id && wiz.session) {
+            wiz.session.statusMessageId = sent.message_id;
+            await saveUploadSession(ctx.db, wiz.session);
+          }
+          return sent;
         }
-        return sent;
       }
     }
 

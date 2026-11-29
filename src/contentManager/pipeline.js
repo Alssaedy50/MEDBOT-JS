@@ -45,6 +45,22 @@ export function normalizeChatIdentifier(raw) {
 }
 
 /**
+ * Check whether a Telegram chat object (or chatId/username) matches the
+ * configured Archive Channel. The Archive Channel is strictly isolated to
+ * archiving/backup/restore only and must never act as an input ingestion source.
+ */
+export async function isArchiveChannelChat(db, chat, env = {}) {
+  if (!chat || typeof chat !== 'object') return false;
+  const archiveChannel = (await resolveWorkerArchiveChannelAsync(db, env)).toLowerCase();
+  if (!archiveChannel) return false;
+  const chatId = String(chat.id ?? '').toLowerCase();
+  const chatUsername = chat.username ? `@${chat.username}`.toLowerCase() : '';
+  if (chatId && archiveChannel === chatId) return true;
+  if (chatUsername && archiveChannel === chatUsername) return true;
+  return false;
+}
+
+/**
  * Check if a message/post originated from the bot's own Archive Channel or carries
  * MEDBOT archive metadata (Self-Ingestion Loop Prevention).
  */
@@ -168,6 +184,18 @@ export async function registerAuthorizedInputSource(
   const normalized = normalizeChatIdentifier(chatId);
   if (!normalized) {
     return { ok: false, text: '⚠️ معرّف قناة الإدخال غير صالح.' };
+  }
+
+  // Strictly separate the Archive Channel from Input Channels
+  const archiveChannel = (await resolveWorkerArchiveChannelAsync(db, env)).toLowerCase();
+  if (archiveChannel && archiveChannel === normalized.toLowerCase()) {
+    return {
+      ok: false,
+      error: 'archive_channel_conflict',
+      text:
+        '⚠️ <b>لا يمكن تعيين قناة الأرشيف كقناة إدخال!</b>\n\n' +
+        'يجب فصل قناة الأرشيف لتقوم بوظيفة الأرشفة والنسخ الاحتياطي فقط؛ اختر قناة أو مجموعة أخرى للاستقبال، أو وجّه الملفات مباشرةً إلى البوت.',
+    };
   }
 
   const collegeId = String(env?.COLLEGE_ID || 'default');
@@ -497,16 +525,26 @@ export async function insertAndArchiveClassifiedResource(
   }
 
   const storageType = toStorageFileType(detectedType);
-  const contentId = await addContent(
-    db,
-    fid,
-    cleanTitle,
-    fileId,
-    storageType,
-    sourceType,
-    null,
-    actorId ? Number(actorId) : null,
-  );
+  // Idempotency guard: avoid inserting a duplicate content row in the same folder
+  const existingRow = fileId
+    ? await get(
+        db,
+        'SELECT id FROM content WHERE folder_id = ? AND file_id = ? LIMIT 1',
+        [fid, String(fileId)],
+      ).catch(() => null)
+    : null;
+  const contentId = existingRow?.[0]
+    ? Number(existingRow[0])
+    : await addContent(
+        db,
+        fid,
+        cleanTitle,
+        fileId,
+        storageType,
+        sourceType,
+        null,
+        actorId ? Number(actorId) : null,
+      );
 
   // Store original filename and extracted academic keywords on the content record
   const keywordsStr = [

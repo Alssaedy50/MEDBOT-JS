@@ -1289,18 +1289,29 @@ export async function integrateSessionFileIntoFolder(db, session, folderId, user
       contentId,
     ]).catch(() => {});
   } else {
-    const existing = await get(
+    const cleanTitle = String(session.title || session.filename || '').trim();
+    const existingByFile = await get(
       db,
       'SELECT id FROM content WHERE folder_id = ? AND file_id = ? LIMIT 1',
       [fid, String(session.fileId)],
     ).catch(() => null);
-    if (existing?.[0]) {
-      contentId = Number(existing[0]);
+    const existingByTitle =
+      !existingByFile?.[0] && cleanTitle
+        ? await get(
+            db,
+            'SELECT id FROM content WHERE folder_id = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) LIMIT 1',
+            [fid, cleanTitle],
+          ).catch(() => null)
+        : null;
+    const existingId = existingByFile?.[0] ?? existingByTitle?.[0] ?? null;
+    if (existingId) {
+      contentId = Number(existingId);
+      session.duplicateSkipped = true;
     } else {
       contentId = await addContent(
         db,
         fid,
-        session.title || session.filename,
+        cleanTitle || 'مورد تعليمي',
         String(session.fileId),
         dbFileType,
         'direct',

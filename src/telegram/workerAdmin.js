@@ -6,6 +6,9 @@ import {
   getAdminRecord,
   getAdminsFullRecords,
   setAdminRole,
+  deleteAdmin,
+  upsertSubAdmin,
+  SECONDARY_ADMIN_PERMISSION_KEYS,
 } from '../db/d1/admins.js';
 import {
   getPendingContributionsCount,
@@ -54,10 +57,9 @@ import {
   FEATURE_LABELS,
   FOLDER_NODE_TYPES,
   NODE_TYPE_LABELS,
-  PERMISSION_KEYS,
   PERMISSION_LABELS,
   PLATFORM_SETTING_DEFAULTS,
-  ROLE_PERMISSION_PRESETS,
+  ROLE_LABELS,
   permissionsToString,
 } from '../constants.js';
 
@@ -82,9 +84,36 @@ function nodeIcon(type) {
   }[String(type ?? '').toLowerCase()] ?? '📁');
 }
 
+function normalizeDedupToken(value) {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[_\-./\\()[\]{}:;,،؟?!]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export async function isStrictWorkerOwner(db, userId, env = {}) {
+  const uid = Number(userId);
+  if (!Number.isSafeInteger(uid) || uid <= 0) return false;
+  const configuredOwner = Number.parseInt(
+    String(env?.PLATFORM_OWNER_ID || env?.ADMIN_ID || '').trim(),
+    10,
+  );
+  if (Number.isSafeInteger(configuredOwner) && configuredOwner > 0 && uid === configuredOwner) {
+    return true;
+  }
+  return isOwner(db, uid).catch(() => false);
+}
+
 export async function buildWorkerAdmin(db, user, env = {}) {
   const id = Number(user.id);
-  if (!(await isAdmin(db, id))) {
+  const callerIsOwner = await isStrictWorkerOwner(db, id, env);
+  if (!callerIsOwner && !(await isAdmin(db, id))) {
     return { text: '🔒 هذه المنطقة مخصصة للمشرفين المعتمدين فقط.', reply_markup: kb(home) };
   }
   const pending = await getPendingContributionsCount(db);
@@ -92,48 +121,26 @@ export async function buildWorkerAdmin(db, user, env = {}) {
   const openMsgs = Number(openMsgsRow?.[0] ?? 0);
 
   const items = [];
-  if ((await hasPermission(db, id, 'can_folders')) || (await hasPermission(db, id, 'can_content'))) {
+  if (callerIsOwner || (await hasPermission(db, id, 'can_folders')) || (await hasPermission(db, id, 'can_content'))) {
     items.push(btn('🗂 الأقسام والمحتوى', 'admin_folders'));
   }
-  if (await hasPermission(db, id, 'can_contributions')) {
+  if (callerIsOwner || (await hasPermission(db, id, 'can_contributions'))) {
     items.push(btn('📥 المساهمات' + (pending ? ` (${pending})` : ''), 'admin_pending'));
   }
-  if (await hasPermission(db, id, 'can_messages')) {
+  if (callerIsOwner || (await hasPermission(db, id, 'can_messages'))) {
     items.push(btn('📬 رسائل الطلاب' + (openMsgs ? ` (${openMsgs})` : ''), 'admin_messages'));
   }
-  if (await hasPermission(db, id, 'can_news')) {
+  if (callerIsOwner || (await hasPermission(db, id, 'can_news'))) {
     items.push(btn('📰 الأخبار', 'admin_news'));
   }
-  if (await hasPermission(db, id, 'can_topics')) {
+  if (callerIsOwner || (await hasPermission(db, id, 'can_topics'))) {
     items.push(btn('🧭 المواضيع', 'admin_topics'));
   }
-  if (await hasPermission(db, id, 'can_notifications')) {
+  if (callerIsOwner || (await hasPermission(db, id, 'can_notifications'))) {
     items.push(btn('🔔 الإشعارات', 'admin_notifications'));
   }
-  if (await hasPermission(db, id, 'can_archive')) {
-    items.push(btn('🗄 أرشيف القناة', 'admin_archive'));
-  }
-  if (await hasPermission(db, id, 'can_settings')) {
-    items.push(btn('⚙️ إعدادات المنصة', 'admin_settings'));
-  }
-  if (await hasPermission(db, id, 'can_visibility')) {
-    items.push(btn('🙈 إظهار/إخفاء الأقسام', 'admin_vis'));
-  }
-  if (await hasPermission(db, id, 'can_ai')) {
-    items.push(btn('🤖 سجل الذكاء الاصطناعي', 'admin_ai'));
-  }
-  if (await hasPermission(db, id, 'can_admins')) {
-    items.push(btn('👥 إدارة المشرفين', 'admin_admins'));
-  }
 
-  const configuredOwner = Number.parseInt(
-    String(env?.PLATFORM_OWNER_ID || env?.ADMIN_ID || '').trim(),
-    10,
-  );
-  const callerIsOwner =
-    (Number.isSafeInteger(configuredOwner) && configuredOwner > 0 && id === configuredOwner) ||
-    (await isOwner(db, id).catch(() => false));
-
+  // Strictly Owner-Only Controls — NEVER rendered for regular users or secondary admins
   const topRows = [];
   if (callerIsOwner) {
     const pendingAiRow = await get(
@@ -147,12 +154,23 @@ export async function buildWorkerAdmin(db, user, env = {}) {
         'cm_home',
       ),
     ]);
+    items.push(btn('🗄 أرشيف القناة', 'admin_archive'));
+    items.push(btn('⚙️ إعدادات المنصة', 'admin_settings'));
+    items.push(btn('🙈 إظهار/إخفاء الأقسام', 'admin_vis'));
+    items.push(btn('🤖 سجل الذكاء الاصطناعي', 'admin_ai'));
+    items.push(btn('👥 إدارة المشرفين', 'admin_admins'));
   }
 
   const rows = [...topRows, ...packButtons(items, 2)];
-  rows.push([btn('📊 حالة التشغيل', 'admin_runtime'), btn('🏠 الرئيسية', 'home')]);
+  rows.push(
+    callerIsOwner
+      ? [btn('📊 حالة التشغيل', 'admin_runtime'), btn('🏠 الرئيسية', 'home')]
+      : [btn('🏠 الرئيسية', 'home')],
+  );
   return {
-    text: '🛠 <b>إدارة المنصة</b>\n\nاختر القسم أو الأداة التي تريد إدارتها:',
+    text: callerIsOwner
+      ? '🛠 <b>إدارة المنصة (لوحة المالك)</b>\n\nاختر القسم أو الأداة التي تريد إدارتها:'
+      : '🛠 <b>لوحة المشرف</b>\n\nاختر القسم المتاح ضمن صلاحياتك:',
     reply_markup: kb(rows),
   };
 }
@@ -328,22 +346,70 @@ export async function uploadWorkerAdminMedia(db, user, message, folderId, bot = 
     defaultTitle = message.audio.file_name || 'ملف صوتي';
   }
   if (!fileId) return { ok: false, text: '⚠️ يرجى إرسال ملف أو صورة أو فيديو أو مقطع صوتي صالح.' };
+  const fileUniqueId =
+    message?.document?.file_unique_id ||
+    message?.video?.file_unique_id ||
+    message?.audio?.file_unique_id ||
+    (Array.isArray(message?.photo) && message.photo.length
+      ? message.photo[message.photo.length - 1]?.file_unique_id
+      : null) ||
+    null;
+
   const title = String(message?.caption || defaultTitle).trim().slice(0, 160);
-  const existingContent = await get(
+  const normTitle = normalizeDedupToken(title);
+
+  // Strict Duplicate Prevention: check exact file_id globally, file_unique_id in ingestion_jobs, or normalized title in the same folder
+  let existingRow = await get(
     db,
-    'SELECT id FROM content WHERE folder_id = ? AND (file_id = ? OR title = ?) LIMIT 1',
-    [fid, String(fileId), title],
+    'SELECT id, title FROM content WHERE file_id = ? LIMIT 1',
+    [String(fileId)],
   ).catch(() => null);
 
-  let contentId = existingContent?.[0] ? Number(existingContent[0]) : null;
-  if (!contentId) {
-    contentId = await addContent(db, fid, title, fileId, fileType, 'direct', null, uid);
-    try {
-      const newsId = await createResourceNewsForContent(db, contentId, uid, 'published');
-      if (newsId) await publishNews(db, newsId);
-    } catch {
-      // Non-fatal
+  if (!existingRow && fileUniqueId) {
+    const jobDup = await get(
+      db,
+      "SELECT content_id, clean_title FROM ingestion_jobs WHERE file_unique_id = ? AND status = 'inserted' AND content_id IS NOT NULL LIMIT 1",
+      [String(fileUniqueId)],
+    ).catch(() => null);
+    if (jobDup?.[0]) existingRow = [jobDup[0], jobDup[1] || title];
+  }
+
+  if (!existingRow && normTitle.length >= 4) {
+    const folderItems = await all(
+      db,
+      'SELECT id, title FROM content WHERE folder_id = ? ORDER BY id DESC LIMIT 120',
+      [fid],
+    ).catch(() => []);
+    for (const [cid, cTitle] of folderItems) {
+      if (normalizeDedupToken(cTitle) === normTitle) {
+        existingRow = [cid, cTitle];
+        break;
+      }
     }
+  }
+
+  if (existingRow?.[0]) {
+    return {
+      ok: true,
+      duplicate: true,
+      contentId: Number(existingRow[0]),
+      folderId: fid,
+      text:
+        `♻️ <b>تم منع التكرار — هذا المورد موجود مسبقاً!</b>\n\n` +
+        `📄 <b>${esc(existingRow[1] || title)}</b> (🆔 <code>#${existingRow[0]}</code>)\n` +
+        `لم يتم إدراجه أو أرشفته مرة أخرى.`,
+      reply_markup: kb([
+        [btn('⬅️ عرض القسم', `admin_folder:${fid}`), btn('🏠 الرئيسية', 'home')],
+      ]),
+    };
+  }
+
+  const contentId = await addContent(db, fid, title, fileId, fileType, 'direct', null, uid);
+  try {
+    const newsId = await createResourceNewsForContent(db, contentId, uid, 'published');
+    if (newsId) await publishNews(db, newsId);
+  } catch {
+    // Non-fatal
   }
 
   let archived = false;
@@ -359,11 +425,12 @@ export async function uploadWorkerAdminMedia(db, user, message, folderId, bot = 
 
   return {
     ok: true,
+    duplicate: false,
     contentId,
     folderId: fid,
     text:
       `✅ <b>تم رفع ونشر المورد للطلاب بنجاح!</b>\n\n📄 <b>${esc(title)}</b>` +
-      (archived ? '\n🗄 تم أرشفته وتحديث نسخة الاسترداد في قناة الأرشيف تلقائياً.' : '') +
+      (archived ? '\n🗄 تم أرشفته في قناة الأرشيف تلقائياً دون تكرار.' : '') +
       '\n\nيمكنك إرسال ملف آخر لنفس القسم الآن، أو العودة للقسم:',
     reply_markup: kb([
       [btn('⬅️ عرض القسم', `admin_folder:${fid}`), btn('🏠 الرئيسية', 'home')],
@@ -402,9 +469,9 @@ export async function resolveWorkerArchiveChannelAsync(db, env = {}) {
   return resolveWorkerArchiveChannel(env);
 }
 
-export async function saveWorkerArchiveChannel(db, user, inputOrMessage, bot = null) {
-  if (!(await hasPermission(db, Number(user.id), 'can_archive'))) {
-    return { ok: false, text: '🔒 غير مصرح.' };
+export async function saveWorkerArchiveChannel(db, user, inputOrMessage, bot = null, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { ok: false, text: '🔒 إعداد قناة الأرشيف مخصص لمالك المنصة فقط.' };
   }
   let candidate = '';
   if (inputOrMessage && typeof inputOrMessage === 'object') {
@@ -428,11 +495,31 @@ export async function saveWorkerArchiveChannel(db, user, inputOrMessage, bot = n
     };
   }
 
+  // Strictly separate the Archive Channel from the configured Input Channel
+  const inputSetting = await get(
+    db,
+    "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1",
+  ).catch(() => null);
+  const configuredInput = resolveWorkerArchiveChannel({
+    MEDBOT_ARCHIVE_CHANNEL: inputSetting?.[0] || env?.INPUT_CHANNEL_ID || env?.MEDBOT_INPUT_CHANNEL || '',
+  }).toLowerCase();
+  if (configuredInput && configuredInput === normalized.toLowerCase()) {
+    return {
+      ok: false,
+      error: 'archive_input_conflict',
+      text:
+        '⚠️ <b>لا يمكن استخدام قناة الإدخال كقناة أرشيف!</b>\n\n' +
+        'يجب فصل قناة الأرشيف لتقوم بوظيفة الأرشفة والنسخ الاحتياطي فقط. اختر قناة مستقلة للأرشيف.',
+    };
+  }
+
   await run(
     db,
     "INSERT INTO settings(key,value) VALUES('archive_channel_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
     [normalized],
   );
+  // Ensure the Archive Channel is never listed as an ingestion input source
+  await run(db, 'DELETE FROM ingestion_sources WHERE LOWER(chat_id) = ?', [normalized.toLowerCase()]).catch(() => {});
 
   let verifyNote = '';
   if (bot?.getChat) {
@@ -448,7 +535,7 @@ export async function saveWorkerArchiveChannel(db, user, inputOrMessage, bot = n
   return {
     ok: true,
     channel: normalized,
-    text: `✅ <b>تم ربط قناة الأرشيف بنجاح!</b>\n\n📡 القناة: <code>${esc(normalized)}</code>${verifyNote}`,
+    text: `✅ <b>تم ربط قناة الأرشيف بنجاح (مفصولة للأرشفة والاسترداد فقط)!</b>\n\n📡 القناة: <code>${esc(normalized)}</code>${verifyNote}`,
   };
 }
 
@@ -1152,9 +1239,9 @@ function parseCaptionHierarchyAndTitle(captionText, fallbackTitle, message = nul
   };
 }
 
-export async function importWorkerArchiveInput(db, user, message, bot = null) {
-  if (!(await hasPermission(db, Number(user.id), 'can_archive'))) {
-    return { ok: false, text: '🔒 غير مصرح.' };
+export async function importWorkerArchiveInput(db, user, message, bot = null, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { ok: false, text: '🔒 الاستيراد من الأرشيف مخصص لمالك المنصة فقط.' };
   }
 
   // 1. Check if the message is a JSON or SQL backup document
@@ -1321,8 +1408,8 @@ export async function importWorkerArchiveInput(db, user, message, bot = null) {
 }
 
 export async function restoreWorkerFromArchiveChannelAuto(db, user, bot, env = {}) {
-  if (!(await hasPermission(db, Number(user.id), 'can_archive'))) {
-    return { ok: false, text: '🔒 غير مصرح.', reply_markup: kb(home) };
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { ok: false, text: '🔒 الاسترداد من قناة الأرشيف مخصص لمالك المنصة فقط.', reply_markup: kb(home) };
   }
   const channel = await resolveWorkerArchiveChannelAsync(db, env);
   if (!channel || !bot?.getChat) {
@@ -1378,8 +1465,8 @@ export async function restoreWorkerFromArchiveChannelAuto(db, user, bot, env = {
 }
 
 export async function buildWorkerArchiveAdmin(db, user, env = {}, bot = null) {
-  if (!(await hasPermission(db, Number(user.id), 'can_archive'))) {
-    return { text: '🔒 غير مصرح.', reply_markup: kb(home) };
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { text: '🔒 إدارة قناة الأرشيف مخصصة لمالك المنصة فقط.', reply_markup: kb(home) };
   }
   const channel = await resolveWorkerArchiveChannelAsync(db, env);
   const totalFolders = Number((await get(db, 'SELECT COUNT(*) FROM folders'))?.[0] ?? 0);
@@ -1429,8 +1516,8 @@ export async function buildWorkerArchiveAdmin(db, user, env = {}, bot = null) {
 }
 
 export async function syncWorkerArchiveAll(db, user, bot, env = {}) {
-  if (!(await hasPermission(db, Number(user.id), 'can_archive'))) {
-    return { text: '🔒 غير مصرح.', reply_markup: kb(home) };
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { text: '🔒 مزامنة قناة الأرشيف مخصصة لمالك المنصة فقط.', reply_markup: kb(home) };
   }
   const channel = await resolveWorkerArchiveChannelAsync(db, env);
   if (!channel) {
@@ -1833,45 +1920,22 @@ async function getSettingVal(db, key) {
   return r?.[0] ?? PLATFORM_SETTING_DEFAULTS[key] ?? '';
 }
 
-export async function buildWorkerSettingsAdmin(db, user) {
-  if (!(await hasPermission(db, Number(user.id), 'can_settings'))) {
-    return { text: '🔒 غير مصرح.', reply_markup: kb(home) };
+export async function buildWorkerSettingsAdmin(db, user, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { text: '🔒 إعدادات المنصة مخصصة لمالك المنصة فقط.', reply_markup: kb(home) };
   }
   const name = await getSettingVal(db, 'platform_name');
   const about = await getSettingVal(db, 'platform_about');
   const contact = await getSettingVal(db, 'contact_text');
-  const archiveRow = await get(db, "SELECT value FROM settings WHERE key='archive_channel_id'").catch(() => null);
-  const archiveVal = archiveRow?.[0] || 'غير مربوطة بعد';
-  const secretRows = await all(
-    db,
-    "SELECT key FROM settings WHERE key LIKE 'college_secret.v1.%' ORDER BY key ASC",
-  ).catch(() => []);
-  const configuredAiKeys = secretRows
-    .map((r) => String(r[0] || '').replace('college_secret.v1.', ''))
-    .filter(Boolean);
 
   return {
     text:
-      `⚙️ <b>إعدادات البوت والكلية</b>\n` +
+      `⚙️ <b>إعدادات هوية البوت والكلية</b>\n` +
       `━━━━━━━━━━━━━━━━━━\n` +
-      `🏷 <b>اسم البوت/الكلية:</b> ${esc(name)}\n` +
-      `📡 <b>قناة الأرشيف:</b> <code>${esc(archiveVal)}</code>\n` +
-      `🤖 <b>مفاتيح الذكاء الاصطناعي المفعلة:</b> ${configuredAiKeys.length ? `<code>${esc(configuredAiKeys.join(', '))}</code>` : 'لم تُضف بعد'}\n\n` +
-      `ℹ️ <b>عن البوت:</b>\n${esc(String(about).slice(0, 160))}\n\n` +
-      `📬 <b>نص التواصل:</b>\n${esc(String(contact).slice(0, 160))}`,
+      `🏷 <b>اسم البوت/الكلية:</b> ${esc(name)}\n\n` +
+      `ℹ️ <b>عن البوت:</b>\n${esc(String(about).slice(0, 180))}\n\n` +
+      `📬 <b>نص التواصل:</b>\n${esc(String(contact).slice(0, 180))}`,
     reply_markup: kb([
-      [
-        btn('📡 إعداد قناة الأرشيف', 'admin_archive'),
-        btn('🔑 مفاتيح الذكاء الاصطناعي', 'cm_ai'),
-      ],
-      [
-        btn('🔑 مفتاح Gemini AI', 'cm_key_set:GEMINI_API_KEY'),
-        btn('🔑 مفتاح Groq AI', 'cm_key_set:GROQ_API_KEY'),
-      ],
-      [
-        btn('🔑 مفتاح OpenRouter', 'cm_key_set:OPENROUTER_API_KEY'),
-        btn('🧠 إدارة المحتوى الذكية', 'cm_home'),
-      ],
       [btn('✏️ تعديل اسم البوت/الكلية', 'admin_set_edit:platform_name')],
       [
         btn('✏️ تعديل نبذة البوت', 'admin_set_edit:platform_about'),
@@ -1882,8 +1946,8 @@ export async function buildWorkerSettingsAdmin(db, user) {
   };
 }
 
-export async function saveWorkerSetting(db, user, key, value) {
-  if (!(await hasPermission(db, Number(user.id), 'can_settings'))) return false;
+export async function saveWorkerSetting(db, user, key, value, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) return false;
   if (!['platform_name', 'platform_about', 'contact_text'].includes(key)) return false;
   const clean = String(value ?? '').trim();
   if (!clean) return false;
@@ -1895,9 +1959,9 @@ export async function saveWorkerSetting(db, user, key, value) {
   return true;
 }
 
-export async function buildWorkerVisibilityAdmin(db, user) {
-  if (!(await hasPermission(db, Number(user.id), 'can_visibility'))) {
-    return { text: '🔒 غير مصرح.', reply_markup: kb(home) };
+export async function buildWorkerVisibilityAdmin(db, user, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { text: '🔒 إظهار وإخفاء الأقسام مخصص لمالك المنصة فقط.', reply_markup: kb(home) };
   }
   const raw = await getSettingVal(db, 'hidden_features');
   const hidden = new Set(String(raw).split(',').map((x) => x.trim()).filter(Boolean));
@@ -1912,8 +1976,8 @@ export async function buildWorkerVisibilityAdmin(db, user) {
   };
 }
 
-export async function toggleWorkerFeatureVisibility(db, user, feature) {
-  if (!(await hasPermission(db, Number(user.id), 'can_visibility'))) return false;
+export async function toggleWorkerFeatureVisibility(db, user, feature, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) return false;
   if (!FEATURES.includes(feature) || feature === 'admin_panel') return false;
   const raw = await getSettingVal(db, 'hidden_features');
   const hidden = new Set(String(raw).split(',').map((x) => x.trim()).filter(Boolean));
@@ -1928,18 +1992,22 @@ export async function toggleWorkerFeatureVisibility(db, user, feature) {
 }
 
 // ---------------------------------------------------------------------------
-// 8. AI Registry & Admins Management (إدارة الذكاء الاصطناعي والمشرفين)
+// 8. AI Registry & Admins Management (إدارة الذكاء الاصطناعي والمشرفين — للمالك فقط)
 // ---------------------------------------------------------------------------
 
-export async function buildWorkerAiAdmin(db, user) {
-  if (!(await hasPermission(db, user.id, 'can_ai'))) {
-    return { text: '🔒 غير مصرح.', reply_markup: kb(home) };
+export async function buildWorkerAiAdmin(db, user, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { text: '🔒 سجل الذكاء الاصطناعي مخصص لمالك المنصة فقط.', reply_markup: kb(home) };
   }
   const stats = await aiUsageStats(db, 1);
   const reg = await aiRegistryGetAll(db);
-  const lines = ['🤖 <b>AI Registry / Runtime</b>', '', 'النماذج المسجلة: ' + reg.length, ''];
-  for (const r of stats.slice(0, 10)) {
-    lines.push('• ' + r[1] + ' / ' + r[2] + ' — ' + r[4] + ' طلب · ' + r[5] + ' ناجح · avg ' + (r[7] ?? '—') + 'ms');
+  const lines = ['🤖 <b>سجل استخدام الذكاء الاصطناعي</b>', '', 'النماذج المسجلة: ' + reg.length, ''];
+  if (!stats.length) {
+    lines.push('• لا توجد إحصائيات استخدام اليوم بعد.');
+  } else {
+    for (const r of stats.slice(0, 10)) {
+      lines.push('• ' + esc(r[1]) + ' / ' + esc(r[2]) + ' — ' + r[4] + ' طلب · ' + r[5] + ' ناجح · avg ' + (r[7] ?? '—') + 'ms');
+    }
   }
   return {
     text: lines.join('\n'),
@@ -1950,94 +2018,196 @@ export async function buildWorkerAiAdmin(db, user) {
   };
 }
 
-export async function buildWorkerAdmins(db, user) {
-  if (!(await hasPermission(db, user.id, 'can_admins'))) {
-    return { text: '🔒 غير مصرح.', reply_markup: kb(home) };
+export async function buildWorkerAdmins(db, user, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { text: '🔒 إدارة المشرفين مخصصة لمالك المنصة فقط.', reply_markup: kb(home) };
   }
   const rows = await getAdminsFullRecords(db);
-  const lines = ['👥 <b>إدارة المشرفين والصلاحيات</b>', ''];
+  const counts = {
+    owner: rows.filter((r) => r.role === 'owner').length,
+    admin: rows.filter((r) => r.role === 'admin').length,
+    reviewer: rows.filter((r) => r.role === 'reviewer').length,
+    none: rows.filter((r) => r.role === 'none').length,
+  };
+  const lines = [
+    '👥 <b>إدارة المشرفين والصلاحيات</b>',
+    '━━━━━━━━━━━━━━━━━━',
+    `👑 المالك: ${counts.owner} · 🛡 المشرفون: ${counts.admin} · 🔎 المراجعون: ${counts.reviewer} · ⛔ الموقوفون: ${counts.none}`,
+    '',
+  ];
   for (const admin of rows) {
-    lines.push('• ' + (admin.username ? '@' + admin.username : admin.telegram_id) + ' — ' + admin.role);
+    const roleLabel = ROLE_LABELS[admin.role] ?? admin.role;
+    const display = admin.username ? '@' + admin.username : String(admin.telegram_id);
+    lines.push(`• ${roleLabel} — <b>${esc(display)}</b> (<code>${admin.telegram_id}</code>)`);
   }
   const buttons = [[btn('➕ إضافة مشرف جديد', 'admin_add_new')]];
   for (const r of rows) {
+    const roleLabel = ROLE_LABELS[r.role] ?? r.role;
+    const display = r.username ? '@' + r.username : String(r.telegram_id);
     buttons.push([
-      btn((r.username ? '@' + r.username : r.telegram_id) + ' · ' + r.role, 'admin_user:' + r.telegram_id),
+      btn(`${roleLabel} · ${display}`.slice(0, 38), 'admin_user:' + r.telegram_id),
     ]);
   }
   buttons.push([btn('⬅️ إدارة المنصة', 'admin'), btn('🏠 الرئيسية', 'home')]);
   return { text: lines.join('\n'), reply_markup: kb(buttons) };
 }
 
-export async function addWorkerNewAdmin(db, user, rawInput) {
-  if (!(await isOwner(db, Number(user.id))) && !(await hasPermission(db, Number(user.id), 'can_admins'))) {
-    return { ok: false, text: '🔒 غير مصرح بإضافة مشرفين.' };
+export async function addWorkerNewAdmin(db, user, inputOrMessage, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { ok: false, text: '🔒 إضافة المشرفين مخصصة لمالك المنصة فقط.' };
   }
-  const input = String(rawInput ?? '').trim();
   let targetId = null;
   let username = null;
-  if (/^\d+$/.test(input)) {
-    targetId = Number(input);
-    const u = await get(db, 'SELECT username FROM users WHERE user_id=?', [targetId]);
-    username = u?.[0] ?? null;
-  } else if (input.startsWith('@')) {
-    const cleanUser = input.slice(1);
-    const u = await get(db, 'SELECT user_id, username FROM users WHERE LOWER(username)=LOWER(?)', [cleanUser]);
-    if (u) {
-      targetId = Number(u[0]);
-      username = u[1];
+
+  if (inputOrMessage && typeof inputOrMessage === 'object') {
+    const fwdUser = inputOrMessage.forward_from || inputOrMessage.forward_origin?.sender_user;
+    if (fwdUser?.id) {
+      targetId = Number(fwdUser.id);
+      username = fwdUser.username || null;
+    } else {
+      inputOrMessage = String(inputOrMessage.text || inputOrMessage.caption || '').trim();
     }
   }
+
   if (!targetId) {
-    return { ok: false, text: '⚠️ يرجى إرسال الرقم التعريفي (Telegram ID) للمشرف الجديد (مثال: <code>123456789</code>).' };
+    const input = String(inputOrMessage ?? '').trim();
+    if (/^\d+$/.test(input)) {
+      targetId = Number(input);
+      const u = await get(db, 'SELECT username FROM users WHERE user_id=?', [targetId]).catch(() => null);
+      username = u?.[0] ?? null;
+    } else if (input.startsWith('@')) {
+      const cleanUser = input.slice(1);
+      const u = await get(db, 'SELECT user_id, username FROM users WHERE LOWER(username)=LOWER(?)', [cleanUser]).catch(() => null);
+      if (u) {
+        targetId = Number(u[0]);
+        username = u[1];
+      }
+    }
   }
-  const perms = permissionsToString(ROLE_PERMISSION_PRESETS.admin);
-  await run(
-    db,
-    "INSERT INTO admins(telegram_id, username, role, permissions) VALUES(?, ?, 'admin', ?) ON CONFLICT(telegram_id) DO UPDATE SET role='admin', permissions=excluded.permissions",
-    [targetId, username, perms],
-  );
-  return { ok: true, targetId, text: `✅ تمت إضافة المشرف <code>${targetId}</code> بنجاح.` };
+
+  if (!targetId) {
+    return {
+      ok: false,
+      text: '⚠️ يرجى إرسال الرقم التعريفي (Telegram ID) للمشرف الجديد (مثال: <code>123456789</code>) أو <code>@username</code> مسجل في البوت، أو توجيه رسالة منه.',
+    };
+  }
+
+  const res = await upsertSubAdmin(db, targetId, username, 'admin', env);
+  if (!res.ok) {
+    if (res.reason === 'cannot_modify_owner') {
+      return { ok: false, text: '⚠️ لا يمكن تعديل أو تخفيض حساب المالك الأساسي للمنصة.' };
+    }
+    return { ok: false, text: '⚠️ تعذر إضافة المشرف؛ تحقق من المعرّف وحاول مجدداً.' };
+  }
+  return {
+    ok: true,
+    targetId,
+    text: `✅ تمت إضافة المشرف ${username ? `<b>@${esc(username)}</b> ` : ''}(<code>${targetId}</code>) بنجاح بصلاحيات مشرف ثانوي (دون خيارات المالك).`,
+  };
 }
 
-export async function buildWorkerAdminUser(db, user, id) {
-  if (!(await hasPermission(db, user.id, 'can_admins'))) {
-    return { text: '🔒 غير مصرح.', reply_markup: kb(home) };
+export async function buildWorkerAdminUser(db, user, id, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { text: '🔒 إدارة المشرفين مخصصة لمالك المنصة فقط.', reply_markup: kb(home) };
   }
-  const rec = await getAdminRecord(db, Number(id));
+  const targetId = Number(id);
+  const rec = await getAdminRecord(db, targetId);
   if (!rec) {
     return { text: '⚠️ المشرف غير موجود.', reply_markup: kb([[btn('⬅️ المشرفون', 'admin_admins')]]) };
   }
-  const permButtons = PERMISSION_KEYS.map((k) =>
+
+  const targetIsOwner = rec.role === 'owner' || (await isStrictWorkerOwner(db, targetId, env));
+  const roleLabel = ROLE_LABELS[rec.role] ?? rec.role;
+
+  if (targetIsOwner) {
+    return {
+      text:
+        `👑 <b>المالك الأساسي للمنصة: ${esc(rec.username ? '@' + rec.username : rec.telegram_id)}</b>\n\n` +
+        `🆔 <code>${rec.telegram_id}</code>\n` +
+        `👑 الدور: <b>${esc(roleLabel)}</b>\n\n` +
+        `🛡 <i>هذا الحساب يملك كافة الصلاحيات الحصرية للمالك ولا يمكن تخفيضه أو حذفه.</i>`,
+      reply_markup: kb([[btn('⬅️ المشرفون', 'admin_admins'), btn('🏠 الرئيسية', 'home')]]),
+    };
+  }
+
+  const roleActions = [];
+  if (rec.role !== 'admin') {
+    roleActions.push(btn('⬆️ ترقية إلى مشرف', `admin_role:${rec.telegram_id}:admin`));
+  }
+  if (rec.role !== 'reviewer') {
+    roleActions.push(btn('🔎 تحويل إلى مراجع', `admin_role:${rec.telegram_id}:reviewer`));
+  }
+
+  const permButtons = SECONDARY_ADMIN_PERMISSION_KEYS.map((k) =>
     btn(`${rec.permissions[k] ? '✅' : '⬜️'} ${PERMISSION_LABELS[k] ?? k}`, `admin_perm:${rec.telegram_id}:${k}`),
   );
-  const rows = [
-    [btn('🛡 مشرف كامل', `admin_role:${rec.telegram_id}:admin`), btn('🔎 مراجع فقط', `admin_role:${rec.telegram_id}:reviewer`)],
-    ...packButtons(permButtons, 2),
-    [btn('⛔ سحب صلاحيات الإشراف', `admin_role:${rec.telegram_id}:none`)],
-    [btn('⬅️ المشرفون', 'admin_admins'), btn('🏠 الرئيسية', 'home')],
-  ];
+
+  const rows = [];
+  if (roleActions.length) rows.push(roleActions);
+  rows.push(...packButtons(permButtons, 2));
+
+  const dangerRow = [];
+  if (rec.role !== 'none') {
+    dangerRow.push(btn('⛔ إيقاف الصلاحيات', `admin_role:${rec.telegram_id}:none`));
+  }
+  dangerRow.push(btn('🗑 حذف المشرف نهائياً', `admin_del_admin:${rec.telegram_id}`));
+  rows.push(dangerRow);
+  rows.push([btn('⬅️ المشرفون', 'admin_admins'), btn('🏠 الرئيسية', 'home')]);
+
   return {
-    text: `👤 <b>إدارة المشرف: ${esc(rec.username ? '@' + rec.username : rec.telegram_id)}</b>\n\n🆔 <code>${rec.telegram_id}</code>\n👑 الدور الحالي: <b>${esc(rec.role)}</b>\n\nيمكنك تغيير الدور أو تخصيص الصلاحيات التفصيلية بالضغط عليها:`,
+    text:
+      `👤 <b>إدارة المشرف: ${esc(rec.username ? '@' + rec.username : rec.telegram_id)}</b>\n\n` +
+      `🆔 <code>${rec.telegram_id}</code>\n` +
+      `🏷 الدور الحالي: <b>${esc(roleLabel)}</b>\n\n` +
+      `يمكنك الترقية أو تغيير الدور أو تخصيص الصلاحيات التشغيلية أو حذفه نهائياً (خيارات المالك تبقى محجوبة دائماً):`,
     reply_markup: kb(rows),
   };
 }
 
-export async function applyWorkerAdminRole(db, user, target, role) {
-  if (!(await isOwner(db, user.id))) return { text: '🔒 المالك فقط.' };
-  const ok = await setAdminRole(db, Number(target), role);
-  return { text: ok ? '✅ تم تحديث الدور.' : '⚠️ تعذر تحديث الدور.' };
+export async function applyWorkerAdminRole(db, user, target, role, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { ok: false, text: '🔒 تعديل أدوار المشرفين مخصص لمالك المنصة فقط.' };
+  }
+  const ok = await setAdminRole(db, Number(target), role, env);
+  if (!ok) {
+    return { ok: false, text: '⚠️ تعذر تحديث الدور (لا يمكن تعديل دور المالك أو دور غير صالح).' };
+  }
+  const msg =
+    role === 'admin'
+      ? '✅ تمت ترقية المشرف إلى دور 🛡 مشرف بنجاح.'
+      : role === 'reviewer'
+        ? '✅ تم تحويل المشرف إلى دور 🔎 مراجع بنجاح.'
+        : '⛔ تم إيقاف صلاحيات المشرف بنجاح.';
+  return { ok: true, text: msg };
 }
 
-export async function toggleWorkerAdminPermission(db, user, target, permKey) {
-  if (!(await isOwner(db, Number(user.id)))) return { ok: false, text: '🔒 المالك فقط.' };
-  if (!PERMISSION_KEYS.includes(permKey)) return { ok: false };
-  const rec = await getAdminRecord(db, Number(target));
-  if (!rec || rec.role === 'owner') return { ok: false };
+export async function toggleWorkerAdminPermission(db, user, target, permKey, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { ok: false, text: '🔒 تعديل الصلاحيات مخصص لمالك المنصة فقط.' };
+  }
+  if (!SECONDARY_ADMIN_PERMISSION_KEYS.includes(permKey)) {
+    return { ok: false, text: '⚠️ هذه الصلاحية حصرية للمالك فقط ولا يمكن منحها لمشرف ثانوي.' };
+  }
+  const targetId = Number(target);
+  const rec = await getAdminRecord(db, targetId);
+  if (!rec || rec.role === 'owner' || (await isStrictWorkerOwner(db, targetId, env))) {
+    return { ok: false, text: '⚠️ لا يمكن تعديل صلاحيات المالك.' };
+  }
   rec.permissions[permKey] = !rec.permissions[permKey];
   await run(db, 'UPDATE admins SET permissions=? WHERE telegram_id=?', [
     permissionsToString(rec.permissions),
-    Number(target),
+    targetId,
   ]);
   return { ok: true };
+}
+
+export async function deleteWorkerAdmin(db, user, target, env = {}) {
+  if (!(await isStrictWorkerOwner(db, Number(user.id), env))) {
+    return { ok: false, text: '🔒 حذف المشرفين مخصص لمالك المنصة فقط.' };
+  }
+  const ok = await deleteAdmin(db, Number(target), env);
+  if (!ok) {
+    return { ok: false, text: '⚠️ تعذر حذف المشرف (لا يمكن حذف حساب المالك أو المشرف غير موجود).' };
+  }
+  return { ok: true, text: `🗑 تم حذف المشرف (<code>${Number(target)}</code>) نهائياً من قائمة الإدارة.` };
 }

@@ -106,7 +106,6 @@ export async function showLanguage(ctx) {
   const rows = [
     [btn(`${current === 'ar' ? '✅ ' : ''}🇸🇦 العربية`, 'lang_set:ar')],
     [btn(`${current === 'en' ? '✅ ' : ''}🇬🇧 English`, 'lang_set:en')],
-    [btn(i18n.t('back', current), 'home')],
     [btn(i18n.t('home', current), 'home')],
   ];
   await ctx.editMessageText(i18n.t('language_title', current), { reply_markup: keyboard(rows) });

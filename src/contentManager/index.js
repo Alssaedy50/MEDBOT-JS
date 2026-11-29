@@ -42,6 +42,7 @@ import {
   ingestTelegramAcademicMessage,
   ingestTelegramBatch,
   insertAndArchiveClassifiedResource,
+  isArchiveChannelChat,
   isAuthorizedInputSource,
   isOwnArchiveMessage,
   normalizeChatIdentifier,
@@ -99,6 +100,7 @@ export {
   ingestTelegramAcademicMessage,
   ingestTelegramBatch,
   insertAndArchiveClassifiedResource,
+  isArchiveChannelChat,
   isAuthorizedInputSource,
   isOwnArchiveMessage,
   isStrictPlatformOwner,
@@ -143,28 +145,57 @@ export async function handleContentManagerChannelPost(update, { db, bot, env = {
 
   const postText = String(channelPost.text || channelPost.caption || '').trim();
 
-  // 1. Support `/connect_archive` inside the Archive Channel
+  // 1. Support `/connect_archive` inside the Archive Channel (strictly separated from Input Channel)
   if (/^\/(connect_archive|link_archive)\b/i.test(postText)) {
     const chId = String(channelPost.chat.id);
+    const chUser = channelPost.chat.username ? `@${channelPost.chat.username}`.toLowerCase() : '';
+    const inputRow = await get(db, "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1").catch(() => null);
+    const configuredInput = normalizeChatIdentifier(
+      inputRow?.[0] || env?.INPUT_CHANNEL_ID || env?.MEDBOT_INPUT_CHANNEL || '',
+    ).toLowerCase();
+    if (configuredInput && (configuredInput === chId.toLowerCase() || (chUser && configuredInput === chUser))) {
+      if (bot?.sendMessage) {
+        await bot
+          .sendMessage(
+            channelPost.chat.id,
+            '⚠️ <b>تعذر ربط هذه القناة كقناة أرشيف!</b>\nهذه القناة مربوطة حالياً كقناة إدخال داتا؛ يجب فصل قناة الأرشيف لتقوم بوظيفتها فقط.',
+          )
+          .catch(() => {});
+      }
+      return { ok: false, status: 'archive_input_conflict', channelId: chId };
+    }
     await run(
       db,
       "INSERT INTO settings(key,value) VALUES('archive_channel_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
       [chId],
     ).catch(() => {});
+    // Ensure archive channel is never listed as an ingestion source
+    await run(db, 'DELETE FROM ingestion_sources WHERE LOWER(chat_id) = ?', [chId.toLowerCase()]).catch(() => {});
     if (bot?.sendMessage) {
       await bot
         .sendMessage(
           channelPost.chat.id,
-          `✅ <b>تم ربط هذه القناة كقناة أرشيف واسترداد سحابي رسمية لبوت MEDBOT!</b>\n📡 معرّف القناة: <code>${chId}</code>`,
+          `✅ <b>تم ربط هذه القناة كقناة أرشيف واسترداد سحابي رسمية لبوت MEDBOT!</b>\n📡 معرّف القناة: <code>${chId}</code>\n\n🗄 <i>هذه القناة مخصصة للأرشفة والنسخ الاحتياطي فقط ولن تُستخدم كقناة إدخال داتا.</i>`,
         )
         .catch(() => {});
     }
     return { ok: true, status: 'archive_channel_connected', channelId: chId };
   }
 
-  // 2. Support `/connect_input` inside an Input Channel
+  // 2. Support `/connect_input` inside an Input Channel (reject if it is the Archive Channel)
   if (/^\/(connect_input|link_input)\b/i.test(postText)) {
     const chId = String(channelPost.chat.id);
+    if (await isArchiveChannelChat(db, channelPost.chat, env)) {
+      if (bot?.sendMessage) {
+        await bot
+          .sendMessage(
+            channelPost.chat.id,
+            '⚠️ <b>لا يمكن ربط قناة الأرشيف كقناة إدخال!</b>\nقناة الأرشيف مخصصة للأرشفة والاسترداد فقط. استخدم قناة أخرى للاستقبال أو وجّه الملفات للبوت مباشرةً.',
+          )
+          .catch(() => {});
+      }
+      return { ok: false, status: 'archive_input_conflict', channelId: chId };
+    }
     const ownerId = (await resolveOwnerTelegramId(db, env)) || Number(env?.ADMIN_ID || 1);
     const collegeId = String(env?.COLLEGE_ID || 'default');
     await run(
@@ -183,11 +214,16 @@ export async function handleContentManagerChannelPost(update, { db, bot, env = {
       await bot
         .sendMessage(
           channelPost.chat.id,
-          `✅ <b>تم ربط هذه القناة كقناة إدخال واستقبال داتا أكاديمية لبوت MEDBOT!</b>\n📡 معرّف القناة: <code>${chId}</code>\n\nيمكنك الآن إرسال أو توجيه دفعات الملفات إلى هنا ليتم تصنيفها وإدراجها وأرشفتها تلقائياً.`,
+          `✅ <b>تم ربط هذه القناة كقناة إدخال واستقبال داتا أكاديمية لبوت MEDBOT!</b>\n📡 معرّف القناة: <code>${chId}</code>\n\nيمكنك الآن إرسال أو توجيه دفعات الملفات من أي قناة إلى هنا ليتم تصنيفها وإدراجها وأرشفتها تلقائياً.`,
         )
         .catch(() => {});
     }
     return { ok: true, status: 'input_channel_connected', channelId: chId };
+  }
+
+  // 3. Strict Archive Channel Isolation: NEVER ingest any post arriving inside the Archive Channel
+  if (await isArchiveChannelChat(db, channelPost.chat, env)) {
+    return { ok: false, status: 'ignored_archive_channel', reason: 'archive_channel_is_archive_only' };
   }
 
   // Ignore edited_channel_post to avoid duplicate re-ingestion on caption tweaks
@@ -195,7 +231,7 @@ export async function handleContentManagerChannelPost(update, { db, bot, env = {
     return { ok: true, status: 'ignored_edit' };
   }
 
-  // 3. Ingest the channel post through the AI Content Management Pipeline
+  // 4. Ingest the channel post through the AI Content Management Pipeline
   return ingestTelegramAcademicMessage({
     db,
     bot,

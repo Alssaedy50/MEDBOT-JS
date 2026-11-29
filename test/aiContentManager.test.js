@@ -945,4 +945,439 @@ test('10. Removed multi-college & platform portal endpoints return 404 while sin
   }
 });
 
+test('11. Strict Owner isolation: Owner-only options never appear to users or secondary admins and are enforced server-side', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001', BOT_TOKEN: '123:abc' };
+  const bot = createFakeBot();
+
+  const {
+    buildWorkerAdmin,
+    buildWorkerAdmins,
+    buildWorkerSettingsAdmin,
+    buildWorkerArchiveAdmin,
+    buildWorkerAiAdmin,
+    buildWorkerVisibilityAdmin,
+    addWorkerNewAdmin,
+    applyWorkerAdminRole,
+    deleteWorkerAdmin,
+  } = await import('../src/telegram/workerAdmin.js');
+  const { buildContentManagerHome } = await import('../src/contentManager/index.js');
+
+  await run(db, 'INSERT INTO admins(telegram_id, role, username) VALUES (?, ?, ?)', [1001, 'owner', 'owner_boss']);
+  await addWorkerNewAdmin(db, { id: 1001 }, '2002', env);
+  await addWorkerNewAdmin(db, { id: 1001 }, '3003', env);
+  await applyWorkerAdminRole(db, { id: 1001 }, 3003, 'reviewer', env);
+
+  const OWNER_ONLY_CBS = [
+    'cm_home',
+    'admin_admins',
+    'admin_archive',
+    'admin_settings',
+    'admin_vis',
+    'admin_ai',
+    'admin_runtime',
+  ];
+
+  // 1. Owner sees ALL Owner-only buttons
+  const ownerDash = await buildWorkerAdmin(db, { id: 1001 }, env);
+  const ownerCbs = ownerDash.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  for (const cb of OWNER_ONLY_CBS) {
+    assert.ok(ownerCbs.includes(cb), `Owner dashboard should include ${cb}`);
+  }
+
+  // 2. Secondary admin sees ONLY operational buttons, ZERO Owner-only buttons
+  const subAdminDash = await buildWorkerAdmin(db, { id: 2002 }, env);
+  const subAdminCbs = subAdminDash.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(subAdminCbs.includes('admin_folders'));
+  assert.ok(subAdminCbs.includes('admin_pending'));
+  for (const cb of OWNER_ONLY_CBS) {
+    assert.ok(!subAdminCbs.includes(cb), `Secondary admin MUST NOT see owner button ${cb}`);
+  }
+
+  // 3. Reviewer sees ONLY contribution review, ZERO Owner-only buttons
+  const reviewerDash = await buildWorkerAdmin(db, { id: 3003 }, env);
+  const reviewerCbs = reviewerDash.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(reviewerCbs.includes('admin_pending'));
+  assert.ok(!reviewerCbs.includes('admin_folders'));
+  for (const cb of OWNER_ONLY_CBS) {
+    assert.ok(!reviewerCbs.includes(cb), `Reviewer MUST NOT see owner button ${cb}`);
+  }
+
+  // 4. Regular user sees denied screen with ZERO admin buttons
+  const userDash = await buildWorkerAdmin(db, { id: 9999 }, env);
+  assert.match(userDash.text, /مخصصة للمشرفين/);
+  const userCbs = userDash.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.deepEqual(userCbs, ['home']);
+
+  // 5. Server-side enforcement: secondary admin calling Owner-only screens/actions directly is blocked
+  for (const actor of [{ id: 2002 }, { id: 3003 }, { id: 9999 }]) {
+    const rAdmins = await buildWorkerAdmins(db, actor, env);
+    assert.match(rAdmins.text, /لمالك المنصة فقط/);
+    const rSettings = await buildWorkerSettingsAdmin(db, actor, env);
+    assert.match(rSettings.text, /لمالك المنصة فقط/);
+    const rArchive = await buildWorkerArchiveAdmin(db, actor, env, bot);
+    assert.match(rArchive.text, /لمالك المنصة فقط/);
+    const rAi = await buildWorkerAiAdmin(db, actor, env);
+    assert.match(rAi.text, /لمالك المنصة فقط/);
+    const rVis = await buildWorkerVisibilityAdmin(db, actor, env);
+    assert.match(rVis.text, /لمالك المنصة فقط/);
+    const rCm = await buildContentManagerHome(db, actor, env);
+    assert.match(rCm.text, /لمالك المنصة/);
+    const rAdd = await addWorkerNewAdmin(db, actor, '4004', env);
+    assert.equal(rAdd.ok, false);
+    const rRole = await applyWorkerAdminRole(db, actor, 2002, 'none', env);
+    assert.equal(rRole.ok, false);
+    const rDel = await deleteWorkerAdmin(db, actor, 2002, env);
+    assert.equal(rDel.ok, false);
+  }
+});
+
+test('12. Admin management lifecycle: add (ID/@username/forward), promote, demote, operational perms, permanent delete & owner immutability', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+
+  const {
+    addWorkerNewAdmin,
+    buildWorkerAdminUser,
+    applyWorkerAdminRole,
+    toggleWorkerAdminPermission,
+    deleteWorkerAdmin,
+  } = await import('../src/telegram/workerAdmin.js');
+  const { getAdminRecord, hasPermission } = await import('../src/db/d1/admins.js');
+
+  await run(db, 'INSERT INTO admins(telegram_id, role, username) VALUES (?, ?, ?)', [1001, 'owner', 'owner_root']);
+  await run(db, 'INSERT INTO users(user_id, username, full_name) VALUES (?, ?, ?)', [5005, 'dr_sara', 'Dr Sara']);
+
+  // 1. Add by numeric ID
+  const addId = await addWorkerNewAdmin(db, { id: 1001 }, '4004', env);
+  assert.equal(addId.ok, true);
+  assert.equal((await getAdminRecord(db, 4004)).role, 'admin');
+
+  // 2. Add by @username
+  const addUser = await addWorkerNewAdmin(db, { id: 1001 }, '@dr_sara', env);
+  assert.equal(addUser.ok, true);
+  assert.equal((await getAdminRecord(db, 5005)).role, 'admin');
+
+  // 3. Add by forwarded message
+  const addFwd = await addWorkerNewAdmin(
+    db,
+    { id: 1001 },
+    { forward_from: { id: 6006, username: 'dr_ali', first_name: 'Ali' } },
+    env,
+  );
+  assert.equal(addFwd.ok, true);
+  assert.equal((await getAdminRecord(db, 6006)).username, 'dr_ali');
+
+  // 4. Demote admin -> reviewer, then promote reviewer -> admin, then revoke -> none
+  const toRev = await applyWorkerAdminRole(db, { id: 1001 }, 4004, 'reviewer', env);
+  assert.equal(toRev.ok, true);
+  assert.equal((await getAdminRecord(db, 4004)).role, 'reviewer');
+  assert.equal(await hasPermission(db, 4004, 'can_folders'), false);
+  assert.equal(await hasPermission(db, 4004, 'can_contributions'), true);
+
+  const toAdmin = await applyWorkerAdminRole(db, { id: 1001 }, 4004, 'admin', env);
+  assert.equal(toAdmin.ok, true);
+  assert.equal((await getAdminRecord(db, 4004)).role, 'admin');
+  assert.equal(await hasPermission(db, 4004, 'can_folders'), true);
+  // Secondary admin must NEVER hold Owner-only permissions
+  for (const ownerKey of ['can_admins', 'can_archive', 'can_settings', 'can_visibility', 'can_ai']) {
+    assert.equal(await hasPermission(db, 4004, ownerKey), false, `Secondary admin must not hold ${ownerKey}`);
+  }
+
+  // 5. Toggle operational permission works; attempting to grant Owner-only permission is rejected
+  const toggleNews = await toggleWorkerAdminPermission(db, { id: 1001 }, 4004, 'can_news', env);
+  assert.equal(toggleNews.ok, true);
+  const toggleOwnerKey = await toggleWorkerAdminPermission(db, { id: 1001 }, 4004, 'can_admins', env);
+  assert.equal(toggleOwnerKey.ok, false);
+  assert.equal(await hasPermission(db, 4004, 'can_admins'), false);
+
+  // 6. Owner immutability: cannot overwrite, demote, toggle, or delete Owner
+  const overwriteOwner = await addWorkerNewAdmin(db, { id: 1001 }, '1001', env);
+  assert.equal(overwriteOwner.ok, false);
+  const demoteOwner = await applyWorkerAdminRole(db, { id: 1001 }, 1001, 'reviewer', env);
+  assert.equal(demoteOwner.ok, false);
+  const deleteOwner = await deleteWorkerAdmin(db, { id: 1001 }, 1001, env);
+  assert.equal(deleteOwner.ok, false);
+  assert.equal((await getAdminRecord(db, 1001)).role, 'owner');
+
+  const ownerCard = await buildWorkerAdminUser(db, { id: 1001 }, 1001, env);
+  const ownerCardCbs = ownerCard.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(!ownerCardCbs.some((c) => c.startsWith('admin_role:') || c.startsWith('admin_del_admin:') || c.startsWith('admin_perm:')));
+
+  // 7. Permanent deletion removes secondary admin from DB cleanly
+  const delRes = await deleteWorkerAdmin(db, { id: 1001 }, 6006, env);
+  assert.equal(delRes.ok, true);
+  assert.equal(await getAdminRecord(db, 6006), null);
+});
+
+test('13. External channel forwarding works even when bot is NOT an admin in the source channel (via bot private chat & input channel)', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+
+  const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
+  const anat = await addFolder(db, y2, 'علم التشريح (Anatomy)', 'subject');
+  const lec = await addFolder(db, anat, 'محاضرات', 'document');
+
+  const sentMessages = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const method = String(url).split('/').pop();
+    const payload = init.body ? JSON.parse(String(init.body)) : {};
+    sentMessages.push({ method, payload });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 400 + sentMessages.length } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  try {
+    const env = {
+      DB: db,
+      BOT_TOKEN: '123456:TESTTOKEN',
+      TELEGRAM_WEBHOOK_SECRET: 'sec-fwd',
+      ADMIN_ID: '1001',
+      PLATFORM_OWNER_ID: '1001',
+      MEDBOT_ARCHIVE_CHANNEL: '-100888999000',
+    };
+
+    await registerAuthorizedInputSource(db, env, {
+      ownerId: 1001,
+      chatId: '-100123456',
+      chatTitle: 'MEDBOT Input Channel',
+    });
+
+    const postWebhook = async (update) =>
+      worker.fetch(
+        new Request('https://medbot.example.com/telegram/webhook', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-telegram-bot-api-secret-token': 'sec-fwd',
+          },
+          body: JSON.stringify(update),
+        }),
+        env,
+      );
+
+    // 1. Owner forwards a PDF from an external channel (-100999888777) where bot is NOT a member/admin -> directly to bot private chat
+    const r1 = await postWebhook({
+      update_id: 9101,
+      message: {
+        message_id: 10,
+        from: { id: 1001, first_name: 'Owner' },
+        chat: { id: 1001, type: 'private' },
+        forward_from_chat: { id: -100999888777, type: 'channel', title: 'السنة الثانية - علم التشريح محاضرات' },
+        forward_date: 1700000000,
+        document: {
+          file_id: 'file_ext_ch_1',
+          file_unique_id: 'uid_ext_ch_1',
+          file_name: 'Thorax_Lecture_1.pdf',
+          mime_type: 'application/pdf',
+        },
+      },
+    });
+    assert.equal(r1.status, 200);
+    let files = await getFiles(db, lec);
+    assert.equal(files.length, 1, 'Forward from external non-member channel to bot private chat must auto-insert');
+
+    // 2. Owner forwards another PDF from another external channel (-100777666555, using Bot API 7 forward_origin) into the bot's Input Channel
+    const r2 = await postWebhook({
+      update_id: 9102,
+      channel_post: {
+        message_id: 20,
+        chat: { id: -100123456, type: 'channel', title: 'MEDBOT Input Channel' },
+        forward_origin: {
+          type: 'channel',
+          chat: { id: -100777666555, type: 'channel', title: 'السنة الثانية علم التشريح محاضرات' },
+          message_id: 77,
+          date: 1700000050,
+        },
+        document: {
+          file_id: 'file_ext_ch_2',
+          file_unique_id: 'uid_ext_ch_2',
+          file_name: 'Abdomen_Lecture_2.pdf',
+          mime_type: 'application/pdf',
+        },
+      },
+    });
+    assert.equal(r2.status, 200);
+    files = await getFiles(db, lec);
+    assert.equal(files.length, 2, 'Forward from external non-member channel into Input Channel must auto-insert');
+
+    // Both resources were archived to the separated Archive Channel
+    const archivedPosts = sentMessages.filter((m) => String(m.payload.chat_id) === '-100888999000');
+    assert.equal(archivedPosts.length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('14. Strict Archive Channel separation: archive channel never ingests posts and cannot conflict with input channel', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = {
+    DB: db,
+    ADMIN_ID: '1001',
+    PLATFORM_OWNER_ID: '1001',
+    MEDBOT_ARCHIVE_CHANNEL: '-100888999000',
+  };
+  const bot = createFakeBot();
+
+  const { saveWorkerArchiveChannel } = await import('../src/telegram/workerAdmin.js');
+  const { handleContentManagerChannelPost } = await import('../src/contentManager/index.js');
+
+  await run(db, 'INSERT INTO admins(telegram_id, role, username) VALUES (?, ?, ?)', [1001, 'owner', 'owner']);
+
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const anat = await addFolder(db, y1, 'التشريح', 'subject');
+  const lec = await addFolder(db, anat, 'محاضرات', 'document');
+
+  // 1. Registering the Archive Channel as an Input Channel is strictly rejected
+  const regConflict = await registerAuthorizedInputSource(db, env, {
+    ownerId: 1001,
+    chatId: '-100888999000',
+    chatTitle: 'Archive Channel',
+  });
+  assert.equal(regConflict.ok, false);
+  assert.equal(regConflict.error, 'archive_channel_conflict');
+
+  // 2. Sending /connect_input inside the Archive Channel is rejected
+  const connectInputConflict = await handleContentManagerChannelPost(
+    {
+      update_id: 9201,
+      channel_post: {
+        message_id: 1,
+        chat: { id: -100888999000, type: 'channel', title: 'Archive Channel' },
+        text: '/connect_input',
+      },
+    },
+    { db, bot, env },
+  );
+  assert.equal(connectInputConflict.ok, false);
+  assert.equal(connectInputConflict.status, 'archive_input_conflict');
+
+  // 3. Any normal file posted directly inside the Archive Channel is strictly ignored (archive-only)
+  const postInArchive = await handleContentManagerChannelPost(
+    {
+      update_id: 9202,
+      channel_post: {
+        message_id: 2,
+        chat: { id: -100888999000, type: 'channel', title: 'Archive Channel' },
+        document: {
+          file_id: 'file_in_archive_only',
+          file_unique_id: 'uid_in_archive_only',
+          file_name: 'Year_1_Anatomy_Lecture_1.pdf',
+        },
+        caption: 'السنة الأولى التشريح محاضرات',
+      },
+    },
+    { db, bot, env },
+  );
+  assert.equal(postInArchive.ok, false);
+  assert.equal(postInArchive.status, 'ignored_archive_channel');
+  assert.equal((await getFiles(db, lec)).length, 0, 'Archive channel posts must never be ingested as new academic data');
+
+  // 4. Register a separate Input Channel, then attempt to bind that same Input Channel as Archive Channel -> rejected
+  const regInput = await registerAuthorizedInputSource(db, env, {
+    ownerId: 1001,
+    chatId: '-100111222333',
+    chatTitle: 'Input Channel',
+  });
+  assert.equal(regInput.ok, true);
+
+  const archiveConflict = await saveWorkerArchiveChannel(db, { id: 1001 }, '-100111222333', bot, env);
+  assert.equal(archiveConflict.ok, false);
+  assert.equal(archiveConflict.error, 'archive_input_conflict');
+});
+
+test('15. Duplicate prevention on manual/interactive uploads and zero duplicate callback buttons across UI screens', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  const {
+    buildWorkerAdmin,
+    buildWorkerSettingsAdmin,
+    buildWorkerAdminUser,
+    addWorkerNewAdmin,
+    uploadWorkerAdminMedia,
+  } = await import('../src/telegram/workerAdmin.js');
+  const {
+    buildContentManagerHome,
+    buildAutoInsertedScreen,
+    buildChannelsConfigScreen,
+  } = await import('../src/contentManager/index.js');
+
+  await run(db, 'INSERT INTO admins(telegram_id, role, username) VALUES (?, ?, ?)', [1001, 'owner', 'owner']);
+  await addWorkerNewAdmin(db, { id: 1001 }, '2002', env);
+
+  const f1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+
+  // 1. Manual admin upload deduplicates by file_id and by normalized title in the same folder
+  const up1 = await uploadWorkerAdminMedia(
+    db,
+    { id: 1001 },
+    { document: { file_id: 'manual_f1', file_unique_id: 'manual_u1', file_name: 'Lecture_Intro.pdf' }, caption: 'محاضرة المقدمة' },
+    f1,
+    bot,
+    env,
+  );
+  assert.equal(up1.ok, true);
+  assert.equal(Boolean(up1.duplicate), false);
+
+  const upDupFile = await uploadWorkerAdminMedia(
+    db,
+    { id: 1001 },
+    { document: { file_id: 'manual_f1', file_unique_id: 'manual_u1', file_name: 'Lecture_Intro.pdf' }, caption: 'محاضرة المقدمة' },
+    f1,
+    bot,
+    env,
+  );
+  assert.equal(upDupFile.duplicate, true);
+
+  const upDupTitle = await uploadWorkerAdminMedia(
+    db,
+    { id: 1001 },
+    { document: { file_id: 'manual_f2_different', file_unique_id: 'manual_u2', file_name: 'Lecture_Intro.pdf' }, caption: 'محاضرة المقدمة' },
+    f1,
+    bot,
+    env,
+  );
+  assert.equal(upDupTitle.duplicate, true);
+  assert.equal((await getFiles(db, f1)).length, 1, 'Manual upload must not insert duplicate file_id or duplicate title');
+
+  // 2. Verify zero duplicate callback_data buttons across key screens
+  const assertNoDuplicateButtons = (screenName, view) => {
+    const cbs = (view?.reply_markup?.inline_keyboard || []).flat().map((b) => b.callback_data);
+    const unique = new Set(cbs);
+    assert.equal(
+      cbs.length,
+      unique.size,
+      `Screen ${screenName} contains duplicate callback_data buttons: ${JSON.stringify(cbs)}`,
+    );
+  };
+
+  // Seed two auto-inserted jobs into the same folder to verify buildAutoInsertedScreen deduplicates folder links
+  await run(
+    db,
+    `INSERT INTO ingestion_jobs (college_id, batch_id, sequence_no, source_chat_id, file_id, content_hash, original_filename, clean_title, detected_type, matched_folder_id, status)
+     VALUES ('default', 'b1', 1, '-1001', 'f_a', 'h_a', 'a.pdf', 'A', 'pdf', ?, 'inserted'),
+            ('default', 'b1', 2, '-1001', 'f_b', 'h_b', 'b.pdf', 'B', 'pdf', ?, 'inserted')`,
+    [f1, f1],
+  );
+
+  assertNoDuplicateButtons('buildWorkerAdmin(owner)', await buildWorkerAdmin(db, { id: 1001 }, env));
+  assertNoDuplicateButtons('buildWorkerAdmin(subadmin)', await buildWorkerAdmin(db, { id: 2002 }, env));
+  assertNoDuplicateButtons('buildWorkerSettingsAdmin', await buildWorkerSettingsAdmin(db, { id: 1001 }, env));
+  assertNoDuplicateButtons('buildWorkerAdminUser(subadmin)', await buildWorkerAdminUser(db, { id: 1001 }, 2002, env));
+  assertNoDuplicateButtons('buildWorkerAdminUser(owner)', await buildWorkerAdminUser(db, { id: 1001 }, 1001, env));
+  assertNoDuplicateButtons('buildContentManagerHome', await buildContentManagerHome(db, { id: 1001 }, env));
+  assertNoDuplicateButtons('buildAutoInsertedScreen', await buildAutoInsertedScreen(db, { id: 1001 }, env));
+  assertNoDuplicateButtons('buildChannelsConfigScreen', await buildChannelsConfigScreen(db, { id: 1001 }, env));
+});
+
+
 

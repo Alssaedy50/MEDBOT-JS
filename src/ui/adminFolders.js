@@ -84,6 +84,13 @@ export async function showAdminPanel(ctx) {
     messages = 0;
   }
 
+  let isOwnerCaller = false;
+  try {
+    isOwnerCaller = db.isOwner(userId);
+  } catch {
+    isOwnerCaller = false;
+  }
+
   const lines = ['🛠 <b>إدارة المنصة</b>', ''];
   const capabilityButtons = [];
 
@@ -108,21 +115,12 @@ export async function showAdminPanel(ctx) {
   if (has(userId, 'can_notifications')) {
     capabilityButtons.push(btn('🔔 الإشعارات', 'admin_notifications'));
   }
-  if (has(userId, 'can_ai')) {
+  if (isOwnerCaller) {
     capabilityButtons.push(btn('🤖 سجل الذكاء الاصطناعي', 'admin_ai'));
-  }
-  if (has(userId, 'can_archive')) {
     capabilityButtons.push(btn('🗄 أرشيف الطوارئ', 'admin_archive'));
-  }
-  if (has(userId, 'can_settings')) {
     capabilityButtons.push(btn('⚙️ إعدادات المنصة', 'admin_settings'));
-  }
-  if (has(userId, 'can_visibility')) {
     capabilityButtons.push(btn('🙈 إظهار/إخفاء الأقسام', 'vis_list'));
-  }
-  if (has(userId, 'can_admins')) {
     capabilityButtons.push(btn('👥 إدارة المشرفين', 'admin_admins'));
-    capabilityButtons.push(btn('👑 نقل الملكية', 'admin_transfer'));
     capabilityButtons.push(btn('📜 سجل التدقيق', 'admin_audit'));
     capabilityButtons.push(btn('🛡 نسخة بيانات MEDBOT', 'backup_menu'));
     capabilityButtons.push(btn('🔐 المتغيرات السرية', 'secrets_menu'));
@@ -130,16 +128,14 @@ export async function showAdminPanel(ctx) {
   }
 
   const topRows = [];
-  try {
-    if (db.isOwner(userId)) {
-      topRows.push([btn('🧠 إدارة المحتوى بالذكاء الاصطناعي', 'cm_home')]);
-    }
-  } catch {
-    // Non-fatal
+  if (isOwnerCaller) {
+    topRows.push([btn('🧠 إدارة المحتوى بالذكاء الاصطناعي', 'cm_home')]);
   }
 
   const rows = [...topRows, ...chunkButtons(capabilityButtons, 2, { maxLabelLength: 20 })];
-  rows.push([btn('📊 حالة التشغيل', 'admin_runtime')]);
+  if (isOwnerCaller) {
+    rows.push([btn('📊 حالة التشغيل', 'admin_runtime')]);
+  }
   rows.push([btn('🏠 الرئيسية', 'home')]);
 
   lines.push('اختر الإجراء الذي تريد تنفيذه:');

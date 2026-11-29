@@ -105,6 +105,27 @@ export function removeSubAdmin(telegramId) {
   }
 }
 
+/**
+ * Permanently delete a sub-admin (and their scopes). Never deletes an owner.
+ */
+export function deleteSubAdmin(telegramId) {
+  try {
+    return withDb((db) => {
+      const row = get(db, 'SELECT role FROM admins WHERE telegram_id = ?', [telegramId]);
+      if (!row) return false;
+      if (row[0] === 'owner') return false;
+      try {
+        run(db, 'DELETE FROM admin_scopes WHERE admin_id = ?', [telegramId]);
+      } catch {
+        // admin_scopes table may not exist in older schemas
+      }
+      return run(db, 'DELETE FROM admins WHERE telegram_id = ?', [telegramId]).changes > 0;
+    });
+  } catch {
+    return false;
+  }
+}
+
 /** True when the account used to be an admin but was revoked. */
 export function adminAccessDenied(telegramId) {
   if (!telegramId || Number(telegramId) <= 0) return false;

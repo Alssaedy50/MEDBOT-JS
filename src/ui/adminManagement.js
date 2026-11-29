@@ -38,7 +38,7 @@ function homeKeyboard() {
 
 function canManageAdmins(userId) {
   try {
-    return db.userHasPermission(userId, 'can_admins');
+    return db.isOwner(userId);
   } catch {
     return false;
   }
@@ -316,6 +316,7 @@ export async function showAdmin(ctx, adminId) {
     } else {
       rows.push([btn('⛔ سحب الوصول', `admin_revoke:${adminId}`)]);
     }
+    rows.push([btn('🗑 حذف المشرف نهائياً', `admin_delete:${adminId}`)]);
   }
 
   rows.push([btn('⬅️ المشرفون', 'admin_admins')]);
@@ -415,8 +416,9 @@ export async function togglePermission(ctx, adminId, key) {
     return;
   }
 
-  if (!db.PERMISSION_KEYS.includes(key)) {
-    await ctx.editMessageText('⚠️ صلاحية غير معروفة.', {
+  const ownerOnlyKeys = new Set(['can_admins', 'can_archive', 'can_settings', 'can_visibility', 'can_ai']);
+  if (!db.PERMISSION_KEYS.includes(key) || ownerOnlyKeys.has(key)) {
+    await ctx.editMessageText('⚠️ هذه الصلاحية حصرية للمالك فقط ولا يمكن منحها لمشرف ثانوي.', {
       reply_markup: keyboard([[btn('⬅️ رجوع', `admin_view:${adminId}`)]]),
     });
     return;
@@ -468,8 +470,10 @@ export async function showPermissions(ctx, adminId) {
     return;
   }
 
+  const ownerOnlyKeys = new Set(['can_admins', 'can_archive', 'can_settings', 'can_visibility', 'can_ai']);
   const rows = [];
   for (const key of db.PERMISSION_KEYS) {
+    if (ownerOnlyKeys.has(key)) continue;
     const granted = record.permissions[key];
     rows.push([btn(`${granted ? '✅' : '⛔'} ${db.PERMISSION_LABELS[key] ?? key}`, `admin_perm:${adminId}:${key}`)]);
   }
@@ -478,7 +482,7 @@ export async function showPermissions(ctx, adminId) {
 
   await ctx.editMessageText(
     `🔐 <b>صلاحيات ${record.username ? `@${esc(record.username)}` : esc(adminId)}</b>\n\n` +
-      'اضغط على أي صلاحية لمنحها أو سحبها.',
+      'اضغط على أي صلاحية لمنحها أو سحبها (خيارات المالك محمية ولا تظهر للمشرفين الثانويين).',
     { reply_markup: keyboard(rows) },
   );
 }
@@ -528,6 +532,42 @@ export async function restoreAdmin(ctx, adminId) {
     });
   }
   await showAdmin(ctx, adminId);
+}
+
+/** Permanently delete a secondary admin record and scopes. Never deletes Owner. */
+export async function deleteAdminPermanent(ctx, adminId) {
+  if (!canManageAdmins(ctx.from.id)) {
+    await ctx.editMessageText('🔒 غير مصرح.', { reply_markup: homeKeyboard() });
+    return;
+  }
+
+  let record;
+  try {
+    record = db.getAdminRecord(adminId);
+  } catch {
+    record = null;
+  }
+  if (!record) {
+    await ctx.editMessageText('⚠️ المشرف غير موجود.', {
+      reply_markup: keyboard([[btn('⬅️ المشرفون', 'admin_admins')]]),
+    });
+    return;
+  }
+  if (record.role === 'owner' || Number(adminId) === Number(ctx.from.id)) {
+    await ctx.editMessageText('⚠️ لا يمكن حذف حساب المالك.', {
+      reply_markup: keyboard([[btn('⬅️ رجوع', `admin_view:${adminId}`)]]),
+    });
+    return;
+  }
+
+  if (db.deleteSubAdmin(adminId)) {
+    await audit.logAction(ctx.from.id, 'admin_remove', {
+      targetType: 'admin',
+      targetId: adminId,
+      details: 'permanent_delete',
+    });
+  }
+  await showAdmins(ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1117,10 @@ export async function adminManagementCallbackHandler(ctx) {
     await restoreAdmin(ctx, Number.parseInt(data.split(':')[1], 10));
     return;
   }
+  if (data.startsWith('admin_delete:')) {
+    await deleteAdminPermanent(ctx, Number.parseInt(data.split(':')[1], 10));
+    return;
+  }
 
   // ---- Scopes ---------------------------------------------------
   if (data.startsWith('scope_menu:')) {
@@ -1130,6 +1174,7 @@ export const ADMIN_MGMT_PREFIXES = [
   'admin_perm:',
   'admin_revoke:',
   'admin_restore:',
+  'admin_delete:',
   'scope_menu:',
   'scope_add:',
   'scope_browse:',
