@@ -126,7 +126,7 @@ export async function isAuthorizedInputSource(db, { chat, from, forwardChat = nu
   const chatType = String(chat?.type || 'private');
   const sourceChat = forwardChat && (forwardChat.id || forwardChat.username) ? forwardChat : chat;
   const sourceChatId = String(sourceChat?.id ?? chatId);
-  const sourceChatUsername = sourceChat?.username ? `@${sourceChat.username}`.toLowerCase() : chatUsername;
+  const sourceChatUsername = sourceChat?.username ? `@${sourceChat.username}`.toLowerCase() : (forwardChat ? '' : chatUsername);
 
   // Never allow the Archive Channel either as the delivery chat or forwarded origin.
   const archiveChannel = (await resolveWorkerArchiveChannelAsync(db, env)).toLowerCase();
