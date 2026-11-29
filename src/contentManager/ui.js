@@ -318,7 +318,7 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
     `📎 <b>الملف الأصلي:</b> <code>${esc(origName)}</code>`,
     `📄 <b>العنوان المقترح:</b> <b>${esc(cleanTitle)}</b>`,
     `🗂 <b>النوع المكتشف:</b> <code>${esc(dtype)}</code>`,
-    caption ? `📝 <b>الوصف:</b> ${esc(String(caption).slice(0, 160))}` : '',
+    caption ? '📝 <b>الوصف الكامل:</b> أُرسل النص الأصلي كاملاً في رسالة مستقلة مرتبطة بهذا الطلب.' : '',
     `🧭 <b>المسار المقترح:</b> <code>${esc(propPath)}</code>`,
     `⚠️ <b>السبب:</b> ${esc(reason)}`,
   ]
@@ -330,6 +330,7 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
     reply_markup: kb([
       [btn('✅ اعتماد إنشاء المسار وإدراج الملف', `cm_app_create:${id}`)],
       [btn('📦 اعتماد المسار وإدراج كل ملفات الدفعة', `cm_app_batch_create:${id}`)],
+      [btn('🧭 استكمال المعلومات وتعديل الأسماء', `cm_app_edit:${id}`)],
       [btn('📂 اختيار قسم موجود يدوياً', `cm_app_pick:${id}:0`)],
       [btn('⏳ تأجيل', `cm_app_postpone:${id}`), btn('❌ رفض', `cm_app_reject:${id}`)],
       [btn('⬅️ رجوع لطابور الموافقات', 'cm_approvals')],
