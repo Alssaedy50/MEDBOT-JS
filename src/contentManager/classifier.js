@@ -1196,12 +1196,15 @@ export async function classifyAcademicResource({
   const proposedSegments = subjectConflict
     ? []
     : buildProposedHierarchySegments(tree, closestParentId, mergedFacets, aiResult);
-  const prefixPath = parentNode ? `${parentNode.fullPath} / ` : '';
+  const parentPathSegments = String(parentNode?.fullPath || '')
+    .split('/')
+    .map((part) => part.trim())
+    .filter((part) => part && !/^(undefined|null)$/i.test(part));
   const proposedPathDisplay = subjectConflict
     ? `تعارض في اسم المادة: ${explicitSubject.canonical} مقابل ${pathSubject.canonical} — يلزم اختيار المادة الصحيحة`
-    : [prefixPath.replace(/\s*\/\s*$/, ''), ...proposedSegments.map((s) => s.name)]
-        .filter((part) => part && !/^(undefined|null)$/i.test(String(part).trim()))
-        .join(' / ');
+    : [...parentPathSegments, ...proposedSegments.map((segment) => String(segment?.name || '').trim())]
+        .filter((part) => part && !/^(undefined|null)$/i.test(part))
+        .join(' / ') || 'يلزم استكمال الوجهة';
 
   const reason = subjectConflict
     ? `تعارضت المادة المحددة صراحةً (${explicitSubject.canonical}) مع المادة المذكورة في المسار (${pathSubject.canonical}). أُوقف الإدراج والإنشاء التلقائيان حتى يختار المالك القسم الصحيح.`
