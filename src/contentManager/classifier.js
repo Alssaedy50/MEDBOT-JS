@@ -1193,7 +1193,9 @@ export async function classifyAcademicResource({
       ? Number(aiResult.closestParentId)
       : detMatch.closestParentId) || 0;
   const parentNode = closestParentId ? tree.byId.get(closestParentId) : null;
-  const parentHasSubject = Boolean(parentNode?.chain?.some((node) => String(node.nodeType || '').toLowerCase() === 'subject'));
+  const parentSubjectNode = parentNode?.chain?.find((node) => String(node.nodeType || '').toLowerCase() === 'subject') || null;
+  const parentHasSubject = Boolean(parentSubjectNode);
+  if (!mergedFacets.subject && parentSubjectNode?.name) mergedFacets.subject = parentSubjectNode.name;
   const hasSubjectContext = Boolean(mergedFacets.subject || parentHasSubject);
   const proposedSegments = subjectConflict || !hasSubjectContext
     ? []
