@@ -368,6 +368,8 @@ async function dispatchTelegramUpdate(update, { env }) {
 
   const handlers = {
     command: async (ctx) => {
+      const proposalEditReply = await handleContentManagerOwnerMessage(ctx, bot, env);
+      if (proposalEditReply) return proposalEditReply;
       clearPendingStates(ctx.userData);
 
       const command = String(ctx.text).trim().split(/\s+/, 1)[0].split('@', 1)[0].slice(1);
