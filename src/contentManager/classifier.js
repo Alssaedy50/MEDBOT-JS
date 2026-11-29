@@ -149,8 +149,8 @@ export function extractTelegramResourceDescriptor(message) {
     };
   }
 
-  if (message.video || message.video_note) {
-    const vid = message.video || message.video_note;
+  if (message.video || message.video_note || message.animation) {
+    const vid = message.video || message.video_note || message.animation;
     const fileName = String(vid.file_name || (caption ? `${caption.slice(0, 60)}.mp4` : `video_${message.message_id || Date.now()}.mp4`)).trim();
     return {
       fileId: vid.file_id,
@@ -862,18 +862,41 @@ function parseAiJsonObject(rawText) {
  * Keep lecturer names consistent without changing the person's actual name.
  */
 export function normalizeInstructorName(value) {
-  const raw = String(value || '').replace(/\s+/g, ' ').trim();
-  if (!raw) return null;
-  const clean = raw.replace(/^(?:الدكتور|الدكتورة|دكتور|دكتورة|doctor|dr\.?|professor|prof\.?)[\s.:：-]*/i, '').trim();
+  let clean = String(value || '')
+    .replace(/[_]+/g, ' ')
+    .replace(/^#+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!clean) return null;
+  for (let i = 0; i < 4; i++) {
+    const next = clean.replace(/^(?:(?:الدكتور|الدكتورة|دكتور|دكتورة|doctor|dr\.?|professor|prof\.?|د\.?)\s*[.:：-]?\s*)/i, '').trim();
+    if (next === clean) break;
+    clean = next;
+  }
+  clean = clean.replace(/\s+#[^\s]+.*$/, '').trim();
+  if (!clean || /^(المادة|الماده|course|subject)$/i.test(clean)) return null;
   return `د. ${clean}`.slice(0, 100);
 }
 
 function extractInstructorName(text) {
   const source = String(text || '');
-  const match = source.match(/(?:الدكتور|الدكتورة|دكتور|دكتورة|د\.?|Dr\.?|Doctor)\s*[:：-]?\s*([\p{L}][\p{L}\s.'’-]{1,70})/iu);
-  if (!match?.[1]) return null;
-  return normalizeInstructorName(match[1].split(/[|،,;\n()[\]{}]/)[0]);
+  const explicit = source.match(/(?:دكتور\s*المادة|دكتور\s*الماده|اسم\s*الدكتور|اسم\s*الدكتورة|الدكتور\s*المسؤول|المحاضر|المحاضرة|مدرس\s*المادة|مدرس\s*الماده|lecturer|instructor)\s*[:：-]\s*([^\r\n]+)/iu);
+  if (explicit?.[1]) {
+    const candidate = explicit[1]
+      .split(/\s+(?=(?:نوع\s*المحتوى|اسم\s*المادة|رقم\s*المحاضرة|المسار|path)\s*[:：-])/i)[0]
+      .trim();
+    const normalized = normalizeInstructorName(candidate);
+    if (normalized) return normalized;
+  }
+  // Require a delimiter after a generic title; never parse "دكتور المادة" as a name.
+  for (const line of source.split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:دكتور|دكتورة|د\.?|Dr\.?|Doctor)\s*[:：-]\s*(.+)$/iu);
+    if (match?.[1]) {
+      const normalized = normalizeInstructorName(match[1]);
+      if (normalized) return normalized;
+    }
+  }
+  return null;
 }
 
 function normalizeTeachingMode(value) {
@@ -928,16 +951,7 @@ export function buildProposedHierarchySegments(tree, closestParentId, facets, ai
   const missing = desired.filter((d) => !existingNames.has(normalizeAcademicToken(d.name)));
   if (missing.length > 0) return missing;
 
-  return [
-    {
-      name: facets.subject || 'مادة عامة',
-      nodeType: 'subject',
-    },
-    {
-      name: facets.section || 'محاضرات',
-      nodeType: facets.sectionNodeType || 'document',
-    },
-  ];
+  return [];
 }
 
 /**
@@ -1104,7 +1118,7 @@ export async function classifyAcademicResource({
       pathSubject: pathSubject.canonical,
     } : null,
     section: aiResult?.section || facets.section || null,
-    instructorName: normalizeInstructorName(aiResult?.instructorName || extractInstructorName(metadataCorpus)),
+    instructorName: extractInstructorName(metadataCorpus) || normalizeInstructorName(aiResult?.instructorName),
     teachingMode: normalizeTeachingMode(aiResult?.teachingMode || metadataCorpus),
     sectionNodeType: facets.sectionNodeType || toStorageFileType(descriptor.detectedType),
     inspectedContent: Boolean(inspectedContentExcerpt),
@@ -1185,7 +1199,9 @@ export async function classifyAcademicResource({
   const prefixPath = parentNode ? `${parentNode.fullPath} / ` : '';
   const proposedPathDisplay = subjectConflict
     ? `تعارض في اسم المادة: ${explicitSubject.canonical} مقابل ${pathSubject.canonical} — يلزم اختيار المادة الصحيحة`
-    : `${prefixPath}${proposedSegments.map((s) => s.name).join(' / ')}`;
+    : [prefixPath.replace(/\s*\/\s*$/, ''), ...proposedSegments.map((s) => s.name)]
+        .filter((part) => part && !/^(undefined|null)$/i.test(String(part).trim()))
+        .join(' / ');
 
   const reason = subjectConflict
     ? `تعارضت المادة المحددة صراحةً (${explicitSubject.canonical}) مع المادة المذكورة في المسار (${pathSubject.canonical}). أُوقف الإدراج والإنشاء التلقائيان حتى يختار المالك القسم الصحيح.`
