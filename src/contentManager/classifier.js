@@ -712,6 +712,12 @@ async function classifyWithAiProviders(
     'قيّم المسار كاملاً من المستوى والترم والبلوك والمادة إلى القسم النهائي، ولا تختر قسماً لمجرد تطابق كلمة عامة إذا كان هناك قسم أدق وأكثر دلالة.',
     'إذا كان القسم المناسب موجوداً، أرجع ID ذلك القسم الموجود فقط وثقة تعكس قوة الأدلة. لا تخترع معرفات أو مسارات موجودة بالفعل تحت اسم مختلف.',
     'إذا لم تستطع التمييز بثقة بين قسمين، أو لم تجد وجهة مناسبة، أرجع matchedFolderId: null وثقة منخفضة مع توضيح سبب الالتباس واقتراح المسار للمراجعة.',
+    'ابحث أولاً عن أقرب عقدة موجودة وذات صلة في أي مستوى من الشجرة، ولا تشترط أن تكون المادة أو القسم النهائي موجوداً. استعمل أقرب أب صحيح ثم اقترح فقط العقد الناقصة تحته.',
+    'استخرج اسم الدكتور/المدرس من اسم الملف والوصف والسياق ومحتوى الملف عند توفره. ميّز بين اسم المدرس وبين اسم المؤلف أو المرجع الخارجي، ولا تخترع اسماً عند غياب الدليل.',
+    'حدّد ما إذا كان المورد تابعاً للمسار النظري أو العملي/المختبر/السريري عندما توجد قرينة. ضع هذا التصنيف في موضعه الصحيح داخل المادة، ثم أضف مجلد المدرس عند ثبوت الاسم، ثم نوع المحتوى.',
+    'إذا غاب أي مستوى مطلوب مثل السنة أو الترم أو البلوك أو المادة أو النظري/العملي أو مجلد المدرس أو نوع المورد، اقترح إنشاء العقدة الناقصة فقط. لا تُنشئها ولا تُدرج المورد؛ كل المقترحات تنتظر موافقة المالك/المشرف.',
+    'اتبع تسمية موحدة: السنوات بصيغة السنة الأولى/الثانية...؛ الفصول بصيغة الفصل الأول/الثاني؛ المواد باسم عربي واضح يتبعه الاسم الإنجليزي بين قوسين عند معرفته؛ المدرس بصيغة د. الاسم؛ مسارا التدريس بصيغة النظري والعملي؛ وأنواع الموارد بأسماء عربية جمع واضحة مثل محاضرات، ملخصات، فيديوهات، تسجيلات صوتية، صور وفلاشات، مراجع وكتب، وبنوك أسئلة واختبارات. لا تكرر المرادفات أو تنشئ اختلافات شكلية لنفس الاسم.',
+    'أرجع proposedSegments مرتبة من أقرب عقدة موجودة إلى الورقة المطلوبة، ولا تعِد إدراج أي عقدة موجودة في المسار الأب. أرفق nodeType مناسباً لكل عقدة، واستخدم doctor للمدرس وtheory أو practical لمسار التدريس.',
     'تعامل مع الصور والصوت والفيديو والمستندات والروابط والنصوص وفق المعلومات والمحتوى المتاح فعلياً لكل وسيط؛ لا تستنتج محتوى غير متاح ولا تستبعد نوعاً من الموارد لمجرد اختلاف صيغته.',
     'أجب بصيغة JSON فقط بدون أي نص إضافي.',
   ].join('\n');
@@ -739,8 +745,10 @@ async function classifyWithAiProviders(
       block: 'string or null',
       subject: 'string or null',
       section: 'string or null',
-      closestParentId: 'number (0 if root, or existing folder ID)',
-      proposedSegments: [{ name: 'folder name', nodeType: 'year|term|block|subject|document|summaries|mcq|books|audio|video|photo|general' }],
+      instructorName: 'verified lecturer/doctor name or null',
+      teachingMode: 'theory|practical|null',
+      closestParentId: 'ID of the nearest relevant existing hierarchy node, or 0',
+      proposedSegments: [{ name: 'only one missing folder name', nodeType: 'year|term|block|subject|theory|practical|doctor|document|summaries|mcq|books|audio|video|photo|general' }],
       reason: 'Arabic explanation of why it matched or why a new section is needed',
     },
   });
@@ -828,16 +836,59 @@ function parseAiJsonObject(rawText) {
 }
 
 /**
+ * Keep lecturer names consistent without changing the person's actual name.
+ */
+export function normalizeInstructorName(value) {
+  const raw = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return null;
+  const clean = raw.replace(/^(?:الدكتور|الدكتورة|دكتور|دكتورة|doctor|dr\.?|professor|prof\.?)[\s.:：-]*/i, '').trim();
+  if (!clean) return null;
+  return `د. ${clean}`.slice(0, 100);
+}
+
+function extractInstructorName(text) {
+  const source = String(text || '');
+  const match = source.match(/(?:الدكتور|الدكتورة|دكتور|دكتورة|د\.?|Dr\.?|Doctor)\s*[:：-]?\s*([\p{L}][\p{L}\s.'’-]{1,70})/iu);
+  if (!match?.[1]) return null;
+  return normalizeInstructorName(match[1].split(/[|،,;\n()[\]{}]/)[0]);
+}
+
+function normalizeTeachingMode(value) {
+  const raw = normalizeAcademicToken(value);
+  if (!raw) return null;
+  if (/\b(practical|lab|laboratory|clinical|osce|ospe)\b|عملي|مختبر|معمل|سريري/.test(raw)) return 'practical';
+  if (/\b(theory|theoretical|lecture)\b|نظري/.test(raw)) return 'theory';
+  return null;
+}
+
+function normalizeProposedSegment(segment) {
+  const rawName = String(segment?.name || '').replace(/\s+/g, ' ').trim();
+  if (!rawName) return null;
+  const nodeType = String(segment?.nodeType || 'general').toLowerCase();
+  if (nodeType === 'doctor' || nodeType === 'instructor' || nodeType === 'teacher') {
+    return { name: normalizeInstructorName(rawName) || rawName, nodeType: 'doctor' };
+  }
+  if (nodeType === 'theory') return { name: 'النظري', nodeType: 'theory' };
+  if (nodeType === 'practical') return { name: 'العملي', nodeType: 'practical' };
+  const knownGroup = Object.values(BILINGUAL_ACADEMIC_LEXICON).flat();
+  const matched = knownGroup.find((entry) =>
+    entry.nodeType === nodeType &&
+    [entry.canonical, ...entry.terms].some((term) => normalizeAcademicToken(term) === normalizeAcademicToken(rawName))
+  );
+  return { name: matched?.canonical || rawName, nodeType };
+}
+
+/**
  * Build the proposed missing hierarchy segments starting from `closestParentId`.
  */
 export function buildProposedHierarchySegments(tree, closestParentId, facets, aiResult = null) {
+  const parentNode = closestParentId ? tree.byId.get(Number(closestParentId)) : null;
+  const existingNames = new Set((parentNode?.chain || []).map((c) => normalizeAcademicToken(c.name)));
   if (Array.isArray(aiResult?.proposedSegments) && aiResult.proposedSegments.length > 0) {
     const valid = aiResult.proposedSegments
-      .filter((s) => s && typeof s.name === 'string' && s.name.trim())
-      .map((s) => ({
-        name: s.name.trim(),
-        nodeType: s.nodeType || 'general',
-      }));
+      .map(normalizeProposedSegment)
+      .filter(Boolean)
+      .filter((s) => !existingNames.has(normalizeAcademicToken(s.name)));
     if (valid.length > 0) return valid;
   }
 
@@ -851,6 +902,8 @@ export function buildProposedHierarchySegments(tree, closestParentId, facets, ai
     facets.term ? { name: facets.term, nodeType: 'term' } : null,
     facets.block ? { name: facets.block, nodeType: 'block' } : null,
     facets.subject ? { name: facets.subject, nodeType: 'subject' } : null,
+    facets.teachingMode ? { name: facets.teachingMode === 'practical' ? 'العملي' : 'النظري', nodeType: facets.teachingMode } : null,
+    facets.instructorName ? { name: facets.instructorName, nodeType: 'doctor' } : null,
     facets.section ? { name: facets.section, nodeType: facets.sectionNodeType || 'document' } : null,
   ].filter(Boolean);
 
@@ -1012,6 +1065,8 @@ export async function classifyAcademicResource({
     block: aiResult?.block || facets.block || null,
     subject: aiResult?.subject || facets.subject || null,
     section: aiResult?.section || facets.section || null,
+    instructorName: normalizeInstructorName(aiResult?.instructorName || extractInstructorName(metadataCorpus)),
+    teachingMode: normalizeTeachingMode(aiResult?.teachingMode || metadataCorpus),
     sectionNodeType: facets.sectionNodeType || toStorageFileType(descriptor.detectedType),
     inspectedContent: Boolean(inspectedContentExcerpt),
   };
