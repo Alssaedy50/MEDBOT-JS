@@ -892,11 +892,6 @@ export function buildProposedHierarchySegments(tree, closestParentId, facets, ai
     if (valid.length > 0) return valid;
   }
 
-  const parentNode = closestParentId ? tree.byId.get(Number(closestParentId)) : null;
-  const existingNames = new Set(
-    (parentNode?.chain || []).map((c) => normalizeAcademicToken(c.name)),
-  );
-
   const desired = [
     facets.level ? { name: facets.level, nodeType: 'year' } : null,
     facets.term ? { name: facets.term, nodeType: 'term' } : null,
