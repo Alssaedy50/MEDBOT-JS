@@ -1193,7 +1193,9 @@ export async function classifyAcademicResource({
       ? Number(aiResult.closestParentId)
       : detMatch.closestParentId) || 0;
   const parentNode = closestParentId ? tree.byId.get(closestParentId) : null;
-  const proposedSegments = subjectConflict
+  const parentHasSubject = Boolean(parentNode?.chain?.some((node) => String(node.nodeType || '').toLowerCase() === 'subject'));
+  const hasSubjectContext = Boolean(mergedFacets.subject || parentHasSubject);
+  const proposedSegments = subjectConflict || !hasSubjectContext
     ? []
     : buildProposedHierarchySegments(tree, closestParentId, mergedFacets, aiResult);
   const parentPathSegments = String(parentNode?.fullPath || '')
@@ -1208,8 +1210,10 @@ export async function classifyAcademicResource({
 
   const reason = subjectConflict
     ? `تعارضت المادة المحددة صراحةً (${explicitSubject.canonical}) مع المادة المذكورة في المسار (${pathSubject.canonical}). أُوقف الإدراج والإنشاء التلقائيان حتى يختار المالك القسم الصحيح.`
-    : !tree.nodes.length
-      ? 'قاعدة البيانات لا تحتوي على أي أقسام أكاديمية مسجلة بعد؛ يتطلب موافقة المالك لإنشاء المسار.'
+    : !hasSubjectContext
+      ? 'لم يتمكن النموذج من تحديد المادة أو الوصول إلى مجلد مادة مؤكد. أدخل اسم المادة أولاً أو اختر وجهة موجودة؛ لن يتم إنشاء مسار تخميني.'
+      : !tree.nodes.length
+        ? 'قاعدة البيانات لا تحتوي على أي أقسام أكاديمية مسجلة بعد؛ يتطلب موافقة المالك لإنشاء المسار.'
       : aiResult?.reason ||
         (resolvedConfidence > 0
           ? `درجة الثقة (${Math.round(resolvedConfidence * 100)}%) أقل من الحد الآمن للإدراج التلقائي أو أن القسم الفرعي غير موجود.`
@@ -1227,6 +1231,7 @@ export async function classifyAcademicResource({
     proposedSegments,
     proposedPathDisplay,
     requiresManualRouting: subjectConflict,
+    requiresManualInput: !hasSubjectContext || subjectConflict,
     reason,
   };
 }
