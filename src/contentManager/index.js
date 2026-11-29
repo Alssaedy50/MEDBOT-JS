@@ -296,7 +296,7 @@ async function buildProposalEditMenu(db, jobId) {
     }]);
   }
   keyboard.push([{ text: '📂 اختيار وجهة موجودة', callback_data: `cm_app_pick:${jobId}:0` }]);
-  if (segments.length) {
+  if (segments.length && meta.subject) {
     keyboard.push([{ text: '✅ اعتماد إنشاء المسار وإدراج الملف', callback_data: `cm_app_create:${jobId}` }]);
   }
   keyboard.push([{ text: '⬅️ تفاصيل الطلب', callback_data: `cm_app_view:${jobId}` }]);
@@ -350,9 +350,23 @@ async function saveProposalEdit(db, jobId, field, value) {
     await run(db, 'UPDATE ingestion_jobs SET clean_title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [cleanValue, Number(jobId)]);
   } else if (field === 'subject') {
     meta.subject = cleanValue;
+    meta.subjectConflict = null;
     const existing = segments.find((segment) => segment.nodeType === 'subject');
     if (existing) existing.name = cleanValue;
-    else if (!parentId) segments.unshift({ name: cleanValue, nodeType: 'subject' });
+    else {
+      const ancestors = parentId > 0 ? await all(
+        db,
+        `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
+           SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
+           UNION ALL
+           SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
+           FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
+         ) SELECT name, node_type FROM folder_chain`,
+        [parentId],
+      ).catch(() => []) : [];
+      const parentAlreadyHasSubject = ancestors.some((ancestor) => String(ancestor?.[1] || '').toLowerCase() === 'subject');
+      if (!parentAlreadyHasSubject) segments.unshift({ name: cleanValue, nodeType: 'subject' });
+    }
   } else if (field === 'instructor') {
     const normalized = normalizeInstructorName(cleanValue);
     if (!normalized) return { ok: false, message: 'لم أستطع قراءة اسم الدكتور. أرسل الاسم فقط، مثال: عارف عبد المغني.' };
