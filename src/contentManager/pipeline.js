@@ -37,6 +37,21 @@ const esc = (v) =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 
+// Telegram sendMessage has a 4096-character limit. Keep chunks below it and
+// prefer line boundaries so long source captions remain readable and complete.
+function splitTelegramText(value, maxLength = 3500) {
+  let remaining = String(value ?? '').trim();
+  const chunks = [];
+  while (remaining.length > maxLength) {
+    let cut = remaining.lastIndexOf('\n', maxLength);
+    if (cut < Math.floor(maxLength * 0.5)) cut = maxLength;
+    chunks.push(remaining.slice(0, cut));
+    remaining = remaining.slice(cut).replace(/^\n+/, '');
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
 /**
  * Normalize a Telegram channel/group identifier (`-100...` or `@username`).
  */
@@ -277,9 +292,9 @@ export async function resolveOrUpdateBatchContext(
   // If this item has an academic context caption (or is a batch context header), update contextText
   const cleanCaption = String(caption || '').trim();
   if (isContextOnlyText && cleanCaption) {
-    contextText = cleanCaption.slice(0, 500);
+    contextText = cleanCaption.slice(0, 3500);
   } else if (cleanCaption && cleanCaption.length >= 6 && (!contextText || mediaGroupId)) {
-    contextText = cleanCaption.slice(0, 500);
+    contextText = cleanCaption.slice(0, 3500);
   }
 
   await run(
@@ -430,7 +445,7 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     `📎 <b>الملف الأصلي:</b> <code>${esc(job.originalFilename || 'بدون اسم')}</code>`,
     `📄 <b>العنوان المقترح:</b> <b>${esc(classification.cleanTitle)}</b>`,
     `🗂 <b>نوع الملف المكتشف:</b> <code>${esc(job.detectedType)}</code>`,
-    job.caption ? `📝 <b>النص/الوصف:</b> ${esc(String(job.caption).slice(0, 140))}` : '',
+    job.caption ? '📝 <b>النص الكامل للملف:</b> سيصل في رسالة مستقلة دون اختصار.' : '',
     '',
     '🔎 <b>المعلومات الأكاديمية المستخرجة:</b>',
     facetsLines.length ? facetsLines.join('\n') : '• لم تتوفر مؤشرات كافية في الاسم',
@@ -490,6 +505,21 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
         'UPDATE ingestion_jobs SET notification_message_id = ? WHERE id = ?',
         [Number(sent.message_id), Number(job.id)],
       ).catch(() => {});
+    }
+
+    // Send the complete original caption separately; never truncate it in the
+    // owner review notification. Each chunk stays below Telegram's text limit.
+    const fullDescription = String(job.caption || '').trim();
+    if (fullDescription) {
+      const chunks = splitTelegramText(fullDescription);
+      for (let index = 0; index < chunks.length; index++) {
+        const partLabel = chunks.length > 1 ? ` (${index + 1}/${chunks.length})` : '';
+        await bot.sendMessage(
+          ownerId,
+          `📝 <b>النص الكامل للملف (#${job.id})${partLabel}</b>\n<pre>${esc(chunks[index])}</pre>`,
+          { parse_mode: 'HTML' },
+        ).catch(() => {});
+      }
     }
     return sent;
   } catch {
