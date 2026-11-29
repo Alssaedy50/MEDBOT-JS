@@ -466,7 +466,7 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     ctx.userData.cm_proposal_edit = { jobId, field };
     await ctx.answer();
     return ctx.editMessageText(
-      `✏️ <b>تعديل بيانات الطلب #${jobId}</b>\\n${prompts[field] || 'أرسل الاسم الجديد لهذا القسم.'}\\n\\nأرسل رسالة نصية واحدة. بعد حفظها ستعود إلى قائمة التعديلات لتكمل بالتسلسل. اكتب /cancel للإلغاء.`,
+      `✏️ <b>تعديل بيانات الطلب #${jobId}</b>\n${prompts[field] || 'أرسل الاسم الجديد لهذا القسم.'}\n\nأرسل رسالة نصية واحدة. بعد حفظها ستعود إلى قائمة التعديلات لتكمل بالتسلسل. اكتب /cancel للإلغاء.`,
       { reply_markup: { inline_keyboard: [[{ text: '↩️ رجوع', callback_data: `cm_app_edit:${jobId}` }]] }, parse_mode: 'HTML' },
     );
   }
