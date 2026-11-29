@@ -468,9 +468,11 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
   const ownerAlerts = bot.calls.filter(
     (c) => c.method === 'sendMessage' && Number(c.payload.chat_id) === 1001,
   );
-  assert.equal(ownerAlerts.length, 2);
-  assert.match(ownerAlerts[0].payload.text, /طلب موافقة المالك/);
-  assert.match(ownerAlerts[0].payload.text, /Year_3_Pharmacology_Lecture_1_Autonomic\.pdf/);
+  const approvalCards = ownerAlerts.filter((c) => /طلب موافقة المالك/.test(c.payload.text));
+  const fullCaptionMessages = ownerAlerts.filter((c) => /النص الكامل للملف/.test(c.payload.text));
+  assert.equal(approvalCards.length, 2);
+  assert.equal(fullCaptionMessages.length, 2);
+  assert.match(approvalCards[0].payload.text, /Year_3_Pharmacology_Lecture_1_Autonomic\.pdf/);
 
   // Verify non-owner cannot approve the proposal
   await assert.rejects(
@@ -566,8 +568,12 @@ test('5. Restored Full MEDBOT Platform + Integrated Owner AI Content Manager + I
       },
     });
     assert.equal(studentRes.status, 200);
-    assert.equal(sentMessages.length, 1);
-    const studentCallbacks = sentMessages[0].payload.reply_markup.inline_keyboard
+    // Other test cases may issue Telegram calls concurrently; assert against this recipient.
+    const studentMenuMessage = sentMessages.find(
+      (message) => message.method === 'sendMessage' && Number(message.payload.chat_id) === 8888,
+    );
+    assert.ok(studentMenuMessage, 'Student must receive the main menu');
+    const studentCallbacks = studentMenuMessage.payload.reply_markup.inline_keyboard
       .flat()
       .map((b) => b.callback_data);
     assert.ok(studentCallbacks.includes('resources'), 'Student library must be restored');
