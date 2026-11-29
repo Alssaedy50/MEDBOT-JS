@@ -453,6 +453,7 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     '',
     `🧭 <b>الوجهة المقترحة:</b>\n<code>${esc(proposal.proposedPathDisplay)}</code>`,
     `⚠️ <b>سبب إيقاف الإدراج التلقائي:</b>\n${esc(proposal.reason)}`,
+    '🧭 إذا كانت المادة أو اسم الدكتور أو نوع الملف أو الوجهة غير صحيحة، اختر «استكمال المعلومات وتعديل الأسماء». سيطلب منك البوت كل معلومة على حدة، ولن ينشئ أي قسم قبل اعتمادك.',
     batchPendingCount > 1
       ? `\n📦 <b>دفعة نشطة:</b> يوجد <b>${batchPendingCount}</b> ملفات معلقة في هذه الدفعة.`
       : '',
