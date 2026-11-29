@@ -696,6 +696,7 @@ export async function ingestTelegramAcademicMessage({
       (Array.isArray(message.photo) && message.photo.length) ||
       message.video ||
       message.video_note ||
+      message.animation ||
       message.audio ||
       message.voice,
   );
@@ -1628,7 +1629,28 @@ export async function executeOwnerApprovalDecision(
       }
     }
 
-    const pathDisplay = propRow?.[3] || segments.map((s) => s.name).join(' / ');
+    const pathRows = await all(
+      db,
+      `WITH RECURSIVE folder_chain(id, parent_id, name, depth) AS (
+         SELECT id, parent_id, name, 0 FROM folders WHERE id = ?
+         UNION ALL
+         SELECT f.id, f.parent_id, f.name, fc.depth + 1
+         FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
+       )
+       SELECT name FROM folder_chain ORDER BY depth DESC`,
+      [Number(leafFolderId)],
+    ).catch(() => []);
+    const persistedPath = pathRows
+      .map((row) => String(row?.[0] ?? '').trim())
+      .filter((name) => name && !/^(undefined|null)$/i.test(name));
+    const proposedPath = String(propRow?.[3] || '')
+      .split('/')
+      .map((part) => part.trim())
+      .filter((part) => part && !/^(undefined|null)$/i.test(part))
+      .join(' / ');
+    const pathDisplay = persistedPath.length
+      ? persistedPath.join(' / ')
+      : proposedPath || segments.map((s) => String(s?.name || '').trim()).filter(Boolean).join(' / ') || `القسم #${leafFolderId}`;
     return {
       ok: true,
       status: 'inserted',
