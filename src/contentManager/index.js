@@ -298,7 +298,7 @@ async function buildProposalEditMenu(db, jobId) {
     keyboard.push([{ text: '✅ اعتماد إنشاء المسار وإدراج الملف', callback_data: `cm_app_create:${jobId}` }]);
   }
   keyboard.push([{ text: '⬅️ تفاصيل الطلب', callback_data: `cm_app_view:${jobId}` }]);
-  return { text: lines.join('\\n'), reply_markup: { inline_keyboard: keyboard } };
+  return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } };
 }
 
 function parseProposalSegments(value) {
@@ -341,7 +341,7 @@ async function saveProposalEdit(db, jobId, field, value) {
   const proposalId = Number(row[4] || 0);
   const parentId = Number(row[5] || 0);
   const segments = parseProposalSegments(row[6]);
-  const cleanValue = String(value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+  const cleanValue = String(value || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   if (!cleanValue) return { ok: false, message: 'الاسم فارغ. أرسل اسماً صحيحاً.' };
 
   if (field === 'title') {
@@ -409,7 +409,7 @@ export async function handleContentManagerOwnerMessage(ctx, bot, env = {}) {
   if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) return null;
 
   const answer = String(ctx.text || '').trim();
-  if (/^\\/cancel$/i.test(answer) || /^(?:إلغاء|الغاء|cancel)$/i.test(answer)) {
+  if (/^\/cancel$/i.test(answer) || /^(?:إلغاء|الغاء|cancel)$/i.test(answer)) {
     ctx.userData.cm_proposal_edit = null;
     return ctx.reply('تم إلغاء تعديل بيانات هذا الطلب. لم يتم إدراج الملف أو إنشاء أي قسم.', {
       reply_markup: { inline_keyboard: [[{ text: '📋 طلبات الموافقة', callback_data: 'cm_approvals' }]] },
@@ -417,11 +417,11 @@ export async function handleContentManagerOwnerMessage(ctx, bot, env = {}) {
     });
   }
   const result = await saveProposalEdit(ctx.db, Number(session.jobId), String(session.field), answer);
-  if (!result.ok) return ctx.reply(`⚠️ ${result.message}\\nأرسل الإجابة مجدداً أو اكتب /cancel للإلغاء.`, { parse_mode: 'HTML' });
+  if (!result.ok) return ctx.reply(`⚠️ ${result.message}\nأرسل الإجابة مجدداً أو اكتب /cancel للإلغاء.`, { parse_mode: 'HTML' });
 
   ctx.userData.cm_proposal_edit = { jobId: Number(session.jobId), field: null };
   const screen = await buildProposalEditMenu(ctx.db, Number(session.jobId));
-  return ctx.reply(`✅ تم حفظ التعديل.\\n🧭 المسار الحالي: <code>${result.pathDisplay || 'تم تحديث البيانات'}</code>\\n\\n${screen.text}`, {
+  return ctx.reply(`✅ تم حفظ التعديل.\n🧭 المسار الحالي: <code>${result.pathDisplay || 'تم تحديث البيانات'}</code>\n\n${screen.text}`, {
     reply_markup: screen.reply_markup,
     parse_mode: 'HTML',
   });
