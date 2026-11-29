@@ -103,6 +103,7 @@ import {
   ensureContentManagerSchema,
   handleContentManagerCallback,
   handleContentManagerChannelPost,
+  handleContentManagerOwnerMessage,
   ingestTelegramAcademicMessage,
   isDedicatedContentManagerMode,
   isStrictPlatformOwner,
@@ -1205,6 +1206,9 @@ async function dispatchTelegramUpdate(update, { env }) {
   }
 
   handlers.message = async (ctx) => {
+    const proposalEditReply = await handleContentManagerOwnerMessage(ctx, bot, env);
+    if (proposalEditReply) return proposalEditReply;
+
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
       if (isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat))) {
         await ingestTelegramAcademicMessage({
