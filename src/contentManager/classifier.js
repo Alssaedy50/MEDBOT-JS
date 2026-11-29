@@ -126,7 +126,7 @@ export function extractTelegramResourceDescriptor(message) {
       mimeType: mime || null,
       fileSize: Number(doc.file_size || 0) || null,
       caption,
-      text: '',
+      text,
       forwardChatTitle,
       mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
     };
@@ -143,7 +143,7 @@ export function extractTelegramResourceDescriptor(message) {
       mimeType: 'image/jpeg',
       fileSize: Number(best.file_size || 0) || null,
       caption,
-      text: '',
+      text,
       forwardChatTitle,
       mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
     };
@@ -161,7 +161,7 @@ export function extractTelegramResourceDescriptor(message) {
       mimeType: String(vid.mime_type || 'video/mp4').toLowerCase(),
       fileSize: Number(vid.file_size || 0) || null,
       caption,
-      text: '',
+      text,
       forwardChatTitle,
       mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
     };
@@ -184,7 +184,7 @@ export function extractTelegramResourceDescriptor(message) {
       mimeType: String(aud.mime_type || 'audio/mpeg').toLowerCase(),
       fileSize: Number(aud.file_size || 0) || null,
       caption,
-      text: '',
+      text,
       forwardChatTitle,
       mediaGroupId: message.media_group_id ? String(message.media_group_id) : null,
     };
@@ -313,7 +313,7 @@ export function buildCleanAcademicTitle(descriptor, extracted = {}) {
   }
 
   // Extract lecture number if present in caption or filename
-  const combined = `${rawFile} ${rawCaption}`;
+  const combined = `${rawFile} ${rawCaption} ${descriptor?.text || ''}`;
   const lecMatch =
     combined.match(/(?:محاضره|محاضرة|lecture|lec)\s*#?\s*(\d{1,2})/i) ||
     combined.match(/\bL(\d{1,2})\b/i);
@@ -730,6 +730,7 @@ async function classifyWithAiProviders(
       detectedType: descriptor.detectedType,
       mimeType: descriptor.mimeType,
       caption: descriptor.caption,
+      text: descriptor.text || null,
       forwardSourceTitle: descriptor.forwardChatTitle,
       batchContext: batchContextText || null,
       documentExcerpt: documentExcerpt ? documentExcerpt.slice(0, 1500) : null,
