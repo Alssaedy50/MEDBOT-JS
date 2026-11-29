@@ -2,7 +2,17 @@ import { handleTelegramWebhook } from './telegram/webhook.js';
 import { createD1TelegramIdempotencyStore, initTelegramWebhookStore } from './db/d1/telegramUpdates.js';
 import { get, run } from './db/d1/core.js';
 import { createR2Storage } from './storage/r2.js';
-import { isForwardedMessage } from './storage/googleDrive.js';
+
+function isForwardedMessage(msg) {
+  return Boolean(
+    msg &&
+      (msg.forward_date ||
+        msg.forward_from ||
+        msg.forward_from_chat ||
+        msg.forward_sender_name ||
+        msg.forward_origin),
+  );
+}
 import { createWorkerTelegramDispatcher } from './telegram/workerDispatcher.js';
 import { buildWorkerHome, buildWorkerAccount } from './telegram/workerHome.js';
 import { buildWorkerLibraryRoot, buildWorkerFolder, findWorkerResources, buildWorkerFile } from './telegram/workerResources.js';
@@ -77,30 +87,10 @@ import {
   saveUploadSession,
   startInteractiveUploadWizard,
 } from './storage/dualUploadInteractive.js';
-import {
-  COLLEGE_STATUS,
-  buildCollegeRuntimeEnv,
-  buildCollegeSetupMenu,
-  buildPlatformOwnerHub,
-  clearPlatformWizardState,
-  ensureCollegeSchema,
-  ensurePlatformSchema,
-  getCollege,
-  getPlatformChannelConfig,
-  handleCollegeSetupCallback,
-  handleCollegeSetupText,
-  handlePlatformOwnerCallback,
-  handlePlatformOwnerText,
-  handlePlatformWebApi,
-  htmlResponse,
-  isAuthorizedCollegeManager,
-  isPlatformOwner,
-  listColleges,
-  renderPlatformWebPortalHtml,
-  verifyUserPlatformMembership,
-} from './platform/index.js';
+import { setSingleCollegeSecret } from './security/workerSecretVault.js';
 
 import {
+  buildAiConfigScreen,
   buildAuditLogsScreen,
   buildChannelsConfigScreen,
   buildContentManagerHome,
@@ -259,10 +249,8 @@ function clearPendingStates(userData) {
   userData.du_new_folder_parent = null;
   userData.du_wizard_session = null;
   userData.du_wizard_mode = null;
-  userData.cs_waiting_secret_name = null;
-  userData.cs_waiting_archive = false;
+  userData.cm_waiting_secret_name = null;
   userData.cm_waiting_input_channel = false;
-  clearPlatformWizardState(userData);
 }
 
 async function isWorkerAdminOrOwner(db, userId, env = {}) {
@@ -327,66 +315,9 @@ async function dispatchTelegramUpdate(update, { env }) {
     return null;
   }
 
-  const platformDb = env.PLATFORM_DB || env.DB;
-
-  async function enforceCollegeAccessAndMembership(ctx, isCallback = false) {
-    const uid = ctx.from?.id;
-    if (!uid) return null;
-
-    // 1. Check if this college is suspended by the Platform Owner
-    if (env.COLLEGE_STATUS === COLLEGE_STATUS.SUSPENDED && !isPlatformOwner(uid, env)) {
-      const reason = env.COLLEGE_SUSPENSION_REASON || 'موقوف مؤقتاً من قِبل إدارة المنصة المركزية.';
-      const msg = `⛔ <b>بوت هذه الكلية متوقف مؤقتاً</b>\n\nالسبب: ${reason}`;
-      if (isCallback) {
-        await ctx.answer();
-        return ctx.editMessageText(msg, { parse_mode: 'HTML' });
-      }
-      return ctx.reply(msg, { parse_mode: 'HTML' });
-    }
-
-    // 2. If college is in `pending_setup`, only allow the College Manager or Platform Owner
-    if (
-      env.COLLEGE_STATUS === COLLEGE_STATUS.PENDING_SETUP &&
-      !isPlatformOwner(uid, env) &&
-      !(await isAuthorizedCollegeManager(ctx.db, uid, env))
-    ) {
-      const msg = '⏳ <b>بوت هذه الكلية قيد الإعداد والتجهيز حالياً</b>\n\nسيتم فتح البوت للطلاب فور استكمال الإعدادات من قِبل إدارة الكلية.';
-      if (isCallback) {
-        await ctx.answer();
-        return ctx.editMessageText(msg, { parse_mode: 'HTML' });
-      }
-      return ctx.reply(msg, { parse_mode: 'HTML' });
-    }
-
-    // 3. Enforce mandatory membership in the developer's central platform channel
-    const membership = await verifyUserPlatformMembership({
-      platformDb,
-      userId: uid,
-      env,
-      collegeBot: bot,
-      forceRefresh: false,
-    });
-    if (!membership.allowed) {
-      if (isCallback) {
-        await ctx.answer();
-        return ctx.editMessageText(membership.text, {
-          reply_markup: membership.reply_markup,
-          parse_mode: 'HTML',
-        });
-      }
-      return ctx.reply(membership.text, {
-        reply_markup: membership.reply_markup,
-        parse_mode: 'HTML',
-      });
-    }
-    return null;
-  }
-
   const handlers = {
     command: async (ctx) => {
       clearPendingStates(ctx.userData);
-      const gateResponse = await enforceCollegeAccessAndMembership(ctx, false);
-      if (gateResponse) return gateResponse;
 
       const command = String(ctx.text).trim().split(/\s+/, 1)[0].split('@', 1)[0].slice(1);
       await ensureConfiguredAdmin(
@@ -409,7 +340,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.reply(res.text, { parse_mode: 'HTML' });
       }
 
-      if (isDedicatedContentManagerMode(env) && !env.PLATFORM_OWNER_BOT_ONLY) {
+      if (isDedicatedContentManagerMode(env)) {
         if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
           const denied = buildUnauthorizedContentManagerNotice();
           return ctx.reply(denied.text, { reply_markup: denied.reply_markup, parse_mode: 'HTML' });
@@ -444,19 +375,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return ctx.reply(cmHome.text, { reply_markup: cmHome.reply_markup, parse_mode: 'HTML' });
       }
 
-      if (command === 'platform') {
-        const hub = await buildPlatformOwnerHub(platformDb, ctx.from, env);
-        return ctx.reply(hub.text, { reply_markup: hub.reply_markup, parse_mode: 'HTML' });
-      }
-      if (command === 'setup') {
-        const setupMenu = await buildCollegeSetupMenu(ctx.db, platformDb, ctx.from, env);
-        return ctx.reply(setupMenu.text, { reply_markup: setupMenu.reply_markup, parse_mode: 'HTML' });
-      }
       if (command === 'start') {
-        if (env.PLATFORM_OWNER_BOT_ONLY && isPlatformOwner(ctx.from?.id, env)) {
-          const hub = await buildPlatformOwnerHub(platformDb, ctx.from, env);
-          return ctx.reply(hub.text, { reply_markup: hub.reply_markup, parse_mode: 'HTML' });
-        }
         const menu = await buildWorkerHome(ctx.db, ctx.from, env);
         return ctx.reply(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
       }
@@ -506,34 +425,7 @@ async function dispatchTelegramUpdate(update, { env }) {
     },
 
     callback: async (ctx) => {
-      // Handle mandatory platform channel verification callback first
-      if (ctx.data === 'verify_platform_sub') {
-        const check = await verifyUserPlatformMembership({
-          platformDb,
-          userId: ctx.from?.id,
-          env,
-          collegeBot: bot,
-          forceRefresh: true,
-        });
-        await ctx.answer();
-        if (!check.allowed) {
-          return ctx.editMessageText(
-            `⚠️ <b>لم يتم العثور على اشتراكك في القناة المركزية بعد!</b>\nيرجى الانضمام للقناة أولاً ثم الضغط على زر التحقق مرة أخرى.\n\n${check.text}`,
-            { reply_markup: check.reply_markup, parse_mode: 'HTML' },
-          );
-        }
-        const homeMenu = await buildWorkerHome(ctx.db, ctx.from, env);
-        return ctx.editMessageText(`✅ <b>تم التحقق من اشتراكك بنجاح! أهلاً بك في المنصة.</b>\n\n${homeMenu.text}`, {
-          reply_markup: homeMenu.reply_markup,
-          parse_mode: 'HTML',
-        });
-      }
-
       const isChannelAction = ctx.message?.chat?.type === 'channel';
-      if (!isChannelAction) {
-        const gateResponse = await enforceCollegeAccessAndMembership(ctx, true);
-        if (gateResponse) return gateResponse;
-      }
 
       // Clear transient input flags on navigation unless selecting folder type
       if (!ctx.data.startsWith('admin_ftype:')) {
@@ -544,7 +436,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         return handleContentManagerCallback(ctx, bot, env);
       }
 
-      if (isDedicatedContentManagerMode(env) && !env.PLATFORM_OWNER_BOT_ONLY) {
+      if (isDedicatedContentManagerMode(env)) {
         if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
           await ctx.answer();
           const denied = buildUnauthorizedContentManagerNotice();
@@ -559,7 +451,7 @@ async function dispatchTelegramUpdate(update, { env }) {
         const disabledPrefixes = [
           'resources', 'library:', 'folder:', 'search', 'assistant', 'news',
           'contributions', 'contribute', 'contrib_folder:', 'my_contributions',
-          'topics', 'topic:', 'contact', 'about', 'account', 'language', 'lang_set:', 'pf_',
+          'topics', 'topic:', 'contact', 'about', 'account', 'language', 'lang_set:',
           'admin_contribs', 'admin_cview:', 'admin_cok:', 'admin_cno:',
           'admin_msgs', 'admin_mview:', 'admin_mrep:', 'admin_mdone:',
           'admin_news', 'admin_nnew', 'admin_nview:', 'admin_npub:', 'admin_nhide:', 'admin_ndel:',
@@ -573,14 +465,6 @@ async function dispatchTelegramUpdate(update, { env }) {
           await ctx.answer();
           return ctx.editMessageText(cmHome.text, { reply_markup: cmHome.reply_markup, parse_mode: 'HTML' });
         }
-      }
-
-      if (ctx.data.startsWith('pf_')) {
-        return handlePlatformOwnerCallback(ctx, bot, env, env.REQUEST_URL || null);
-      }
-
-      if (ctx.data.startsWith('cs_')) {
-        return handleCollegeSetupCallback(ctx, bot, env);
       }
 
       if (ctx.data.startsWith('du_')) {
@@ -1199,24 +1083,35 @@ async function dispatchTelegramUpdate(update, { env }) {
       return null;
     }
 
-    const gateResponse = await enforceCollegeAccessAndMembership(ctx, false);
-    if (gateResponse) return gateResponse;
-
-    if (isDedicatedContentManagerMode(env) && !env.PLATFORM_OWNER_BOT_ONLY) {
+    if (isDedicatedContentManagerMode(env)) {
       if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
         const denied = buildUnauthorizedContentManagerNotice();
         return ctx.reply(denied.text, { reply_markup: denied.reply_markup, parse_mode: 'HTML' });
       }
     }
 
-    if (await handlePlatformOwnerText(ctx, bot, env, env.REQUEST_URL || null)) {
-      return;
-    }
-    if (await handleCollegeSetupText(ctx, bot, env)) {
-      return;
-    }
-
     const isAdminCaller = await isWorkerAdminOrOwner(ctx.db, ctx.from?.id, env);
+
+    if (ctx.userData?.cm_waiting_secret_name && (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
+      const secretName = ctx.userData.cm_waiting_secret_name;
+      ctx.userData.cm_waiting_secret_name = null;
+      if (ctx.message?.message_id && bot?.deleteMessage) {
+        await bot.deleteMessage(ctx.chatId, ctx.message.message_id).catch(() => {});
+      }
+      try {
+        const saved = await setSingleCollegeSecret(ctx.db, env, secretName, String(ctx.text || '').trim());
+        const screen = await buildAiConfigScreen(ctx.db, ctx.from, env);
+        return ctx.reply(
+          `✅ <b>تم حفظ وتشفير مفتاح ${saved.name} بنجاح!</b> (<code>${saved.masked}</code>)\n\n${screen.text}`,
+          { reply_markup: screen.reply_markup, parse_mode: 'HTML' },
+        );
+      } catch {
+        return ctx.reply('⚠️ تعذر حفظ المفتاح؛ تأكد من أنه غير فارغ ثم حاول مرة أخرى.', {
+          reply_markup: { inline_keyboard: [[{ text: '🤖 إعدادات الذكاء الاصطناعي', callback_data: 'cm_ai' }]] },
+          parse_mode: 'HTML',
+        });
+      }
+    }
 
     if (ctx.userData?.cm_waiting_input_channel && (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
       ctx.userData.cm_waiting_input_channel = false;
@@ -1396,18 +1291,11 @@ async function dispatchTelegramUpdate(update, { env }) {
       return null;
     }
 
-    const gateResponse = await enforceCollegeAccessAndMembership(ctx, false);
-    if (gateResponse) return gateResponse;
-
-    if (isDedicatedContentManagerMode(env) && !env.PLATFORM_OWNER_BOT_ONLY) {
+    if (isDedicatedContentManagerMode(env)) {
       if (!(await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
         const denied = buildUnauthorizedContentManagerNotice();
         return ctx.reply(denied.text, { reply_markup: denied.reply_markup, parse_mode: 'HTML' });
       }
-    }
-
-    if (ctx.userData?.cs_waiting_archive) {
-      if (await handleCollegeSetupText(ctx, bot, env)) return;
     }
 
     if (ctx.userData?.cm_waiting_input_channel && (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
@@ -1529,90 +1417,9 @@ async function webhookResponse(request, env) {
   return handleTelegramWebhook(request, { env: runtimeEnv, idempotency, dispatch: dispatchTelegramUpdate });
 }
 
-async function collegeWebhookResponse(request, env, rawCollegeId) {
-  const platformDb = env.PLATFORM_DB || env.DB;
-  if (!platformDb) return json({ ok: false, error: 'd1_not_configured' }, 503);
-
-  try {
-    await ensureWorkerSchema(env.DB);
-    await ensurePlatformSchema(platformDb);
-  } catch (err) {
-    lastWorkerError = `platform_schema_init_failed: ${err?.message || err}`;
-    return json({ ok: false, error: 'd1_schema_init_failed' }, 503);
-  }
-
-  let college;
-  try {
-    college = await getCollege(platformDb, rawCollegeId, env, { includeDecryptedToken: true });
-  } catch {
-    return json({ ok: false, error: 'invalid_college_id' }, 400);
-  }
-  if (!college || college.status === COLLEGE_STATUS.DECOMMISSIONED) {
-    return json({ ok: false, error: 'college_not_found' }, 404);
-  }
-
-  const collegeEnv = await buildCollegeRuntimeEnv(platformDb, env, college.college_id);
-  collegeEnv.COLLEGE_STATUS = college.status;
-  collegeEnv.COLLEGE_SUSPENSION_REASON = college.suspension_reason;
-  collegeEnv.REQUEST_URL = request.url;
-  collegeEnv.TELEGRAM_WEBHOOK_SECRET = college.webhook_secret || env.TELEGRAM_WEBHOOK_SECRET || '';
-
-  if (!collegeEnv.DB) {
-    return json({ ok: false, error: 'college_db_not_configured' }, 503);
-  }
-
-  await ensureCollegeSchema(collegeEnv.DB);
-  const idempotency = createD1TelegramIdempotencyStore(collegeEnv.DB);
-  return handleTelegramWebhook(request, {
-    env: collegeEnv,
-    idempotency,
-    dispatch: dispatchTelegramUpdate,
-  });
-}
-
-async function platformOwnerWebhookResponse(request, env) {
-  const platformDb = env.PLATFORM_DB || env.DB;
-  if (!platformDb) return json({ ok: false, error: 'd1_not_configured' }, 503);
-
-  try {
-    await ensureWorkerSchema(env.DB);
-    await ensurePlatformSchema(platformDb);
-  } catch (err) {
-    lastWorkerError = `platform_schema_init_failed: ${err?.message || err}`;
-    return json({ ok: false, error: 'd1_schema_init_failed' }, 503);
-  }
-
-  const platformBotEnv = {
-    ...env,
-    PLATFORM_DB: platformDb,
-    TELEGRAM_BOT_TOKEN: env.PLATFORM_BOT_TOKEN || env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN,
-    BOT_TOKEN: env.PLATFORM_BOT_TOKEN || env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN,
-    TELEGRAM_WEBHOOK_SECRET: env.PLATFORM_WEBHOOK_SECRET || env.TELEGRAM_WEBHOOK_SECRET,
-    PLATFORM_OWNER_BOT_ONLY: true,
-    REQUEST_URL: request.url,
-  };
-
-  const idempotency = createD1TelegramIdempotencyStore(platformDb);
-  return handleTelegramWebhook(request, {
-    env: platformBotEnv,
-    idempotency,
-    dispatch: dispatchTelegramUpdate,
-  });
-}
-
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const accept = String(request.headers.get('accept') || '');
-    if (request.method === 'GET' && (url.pathname === '/dashboard' || (url.pathname === '/' && accept.includes('text/html')))) {
-      return htmlResponse(renderPlatformWebPortalHtml());
-    }
-    if (url.pathname.startsWith('/api/platform/')) {
-      if (env.DB) {
-        await ensureWorkerSchema(env.DB).catch(() => {});
-      }
-      return handlePlatformWebApi(request, env);
-    }
     if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) return healthResponse(env);
     if (request.method === 'GET' && url.pathname === '/telegram/status') {
       let tables = 0;
@@ -1635,7 +1442,7 @@ export default {
         ok: Boolean(env.DB) && !d1Error,
         mode: isDedicatedContentManagerMode(env)
           ? 'dedicated_ai_content_manager'
-          : 'full_platform_with_ai_content_manager',
+          : 'single_college_medbot_with_ai_content_manager',
         bot_token_configured: Boolean(env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN),
         webhook_secret_configured: Boolean(env.TELEGRAM_WEBHOOK_SECRET),
         admin_id_configured: Boolean(env.ADMIN_ID),
@@ -1644,30 +1451,8 @@ export default {
         last_error: storedError,
       });
     }
-    if (request.method === 'GET' && url.pathname === '/platform/status') {
-      const platformDb = env.PLATFORM_DB || env.DB;
-      if (!platformDb) return json({ ok: false, error: 'd1_not_configured' }, 503);
-      await ensurePlatformSchema(platformDb);
-      const colleges = await listColleges(platformDb, env);
-      const chCfg = await getPlatformChannelConfig(platformDb, env);
-      return json({
-        ok: true,
-        platform: 'MEDBOT Multi-College Platform',
-        colleges_total: colleges.length,
-        colleges_active: colleges.filter((c) => c.status === COLLEGE_STATUS.ACTIVE).length,
-        colleges_pending: colleges.filter((c) => c.status === COLLEGE_STATUS.PENDING_SETUP).length,
-        colleges_suspended: colleges.filter((c) => c.status === COLLEGE_STATUS.SUSPENDED).length,
-        mandatory_channel_enabled: chCfg.enabled,
-        mandatory_channel_id: chCfg.channelId,
-      });
-    }
     if (url.pathname === '/backup/latest') return backupEndpoint(request, env);
     if (url.pathname === '/telegram/webhook') return webhookResponse(request, env);
-    if (url.pathname.startsWith('/telegram/webhook/')) {
-      const collegeSlug = decodeURIComponent(url.pathname.slice('/telegram/webhook/'.length)).replace(/\/+$/, '');
-      if (collegeSlug) return collegeWebhookResponse(request, env, collegeSlug);
-    }
-    if (url.pathname === '/platform/webhook') return platformOwnerWebhookResponse(request, env);
     if (url.pathname === '/storage/status') {
       return json({
         ok: Boolean(env.FILES),

@@ -29,7 +29,7 @@ import {
   isModelSuitableForMedbot,
   request as callAiProvider,
 } from '../ai/providers.js';
-import { getCollegeSecretsMap } from '../platform/registry.js';
+import { getSingleCollegeSecretsMap } from '../security/workerSecretVault.js';
 import { normalizeAcademicToken } from './schema.js';
 
 export const AUTO_INSERT_CONFIDENCE_THRESHOLD = 0.75;
@@ -554,23 +554,91 @@ export function matchExistingHierarchyDeterministically(tree, combinedText, face
 }
 
 /**
+ * Detect multi-part numbering or explicit revision markers (e.g. `v2`, `محدث`, `تعديل`)
+ * so revised uploads are merged smartly rather than blindly blocked or duplicated.
+ */
+export function detectResourceSequenceAndRevision(descriptor = {}, cleanTitle = '') {
+  const combined = `${descriptor?.originalFilename || ''} ${descriptor?.caption || ''} ${cleanTitle || ''}`.trim();
+  const revMatch = combined.match(/\b(v\d+|rev(?:ised)?|upd(?:ated)?|edition\s*\d+)\b|(محدث|محدّث|تعديل|معدل|معدّل|نسخة\s*جديدة|اصدار\s*\d+|إصدار\s*\d+)/i);
+  const partMatch =
+    combined.match(/(?:part|pt|lec(?:ture)?|محاضره|محاضرة|جزء|ج)\s*#?[-:_]?\s*(\d{1,3})/i) ||
+    combined.match(/\bL(\d{1,2})\b/i);
+
+  const strippedBase = normalizeAcademicToken(
+    combined
+      .replace(/\.[A-Za-z0-9]{2,5}$/, '')
+      .replace(/\b(v\d+|rev(?:ised)?|upd(?:ated)?|new)\b|(محدث|محدّث|تعديل|معدل|معدّل|نسخة\s*جديدة)/gi, ' '),
+  );
+
+  return {
+    isRevision: Boolean(revMatch),
+    revisionTag: revMatch ? String(revMatch[0]).trim() : null,
+    partNumber: partMatch ? Number(partMatch[1]) : null,
+    baseKey: strippedBase,
+  };
+}
+
+function extractPdfMetadataAndReadableText(rawContent) {
+  const raw = String(rawContent || '');
+  if (!raw) return '';
+
+  const pdfMetaParts = [];
+  for (const tag of ['Title', 'Subject', 'Keywords', 'Author']) {
+    const m = raw.match(new RegExp(`/${tag}\\s*\\(([^()]{2,200})\\)`, 'i'));
+    if (m?.[1]) {
+      const cleanedTag = m[1].replace(/\\([()\\])/g, '$1').trim();
+      if (cleanedTag) pdfMetaParts.push(cleanedTag);
+    }
+  }
+
+  const readable = raw
+    .replace(/[^\p{L}\p{N}\s.,:;()-]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return [pdfMetaParts.join(' | '), readable].filter(Boolean).join('\n').trim().slice(0, 2200);
+}
+
+function bytesToBase64(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (!arr.length) return '';
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < arr.length; i += chunk) {
+    binary += String.fromCharCode(...arr.subarray(i, i + chunk));
+  }
+  return typeof globalThis.btoa === 'function' ? globalThis.btoa(binary) : '';
+}
+
+function dedupeProviderPool(items) {
+  const dedup = new Map();
+  for (const item of items) {
+    if (!item || !isModelSuitableForMedbot(item)) continue;
+    dedup.set(`${item.provider}|${item.model}|${item.endpoint || ''}`, item);
+  }
+  return [...dedup.values()];
+}
+
+/**
  * Discover and query configured AI providers (Gemini, Groq, OpenRouter) for
  * structured JSON classification against the authoritative hierarchy tree.
  */
-async function classifyWithAiProviders(db, env, { descriptor, tree, facets, documentExcerpt = '', batchContextText = '' }) {
-  const collegeSecrets = await getCollegeSecretsMap(db, env, env?.COLLEGE_ID || 'default').catch(() => ({}));
+async function classifyWithAiProviders(
+  db,
+  env,
+  { descriptor, tree, facets, documentExcerpt = '', batchContextText = '', inlineImages = null },
+) {
+  const collegeSecrets = await getSingleCollegeSecretsMap(db, env).catch(() => ({}));
   const effectiveEnv = { ...env, ...collegeSecrets };
 
-  const hasExplicitKeyInEnv = Boolean(
-    effectiveEnv?.GEMINI_API_KEY?.trim() ||
-      effectiveEnv?.GROQ_API_KEY?.trim() ||
-      effectiveEnv?.OPENROUTER_API_KEY?.trim(),
-  );
-  if (!hasExplicitKeyInEnv) return null;
+  const hasGemini = Boolean(effectiveEnv?.GEMINI_API_KEY?.trim());
+  const hasGroq = Boolean(effectiveEnv?.GROQ_API_KEY?.trim());
+  const hasOpenRouter = Boolean(effectiveEnv?.OPENROUTER_API_KEY?.trim());
+  if (!hasGemini && !hasGroq && !hasOpenRouter) return null;
 
   const persisted = await aiRegistryGetHealthy(db).catch(() => []);
-  const out = persisted
-    .map((r) => ({
+  const persistedPool = dedupeProviderPool(
+    persisted.map((r) => ({
       id: r[0],
       provider: r[1],
       model: r[2],
@@ -578,27 +646,39 @@ async function classifyWithAiProviders(db, env, { descriptor, tree, facets, docu
       availability: r[4],
       latency_ms: r[6],
       success_rate: r[7],
-    }))
-    .filter(isModelSuitableForMedbot);
+    })),
+  );
 
-  const discovered = await Promise.allSettled([
-    discoverGeminiModels(fetch, effectiveEnv),
-    discoverGroqModels(fetch, effectiveEnv),
-    discoverOpenrouterModels(fetch, effectiveEnv),
-  ]);
-  for (const d of discovered) {
-    if (d.status === 'fulfilled' && Array.isArray(d.value)) {
-      for (const item of d.value) {
-        if (isModelSuitableForMedbot(item)) out.push(item);
+  // Use healthy persisted models first to eliminate discovery latency on bursts.
+  // Only discover from network APIs when no suitable healthy models are cached yet.
+  let pool = persistedPool;
+  if (inlineImages?.length && hasGemini) {
+    pool = persistedPool.filter((m) => m.provider === 'google_gemini');
+  }
+
+  if (!pool.length) {
+    const discovered = await Promise.allSettled([
+      hasGemini ? discoverGeminiModels(fetch, effectiveEnv) : Promise.resolve([]),
+      !inlineImages?.length && hasGroq ? discoverGroqModels(fetch, effectiveEnv) : Promise.resolve([]),
+      !inlineImages?.length && hasOpenRouter ? discoverOpenrouterModels(fetch, effectiveEnv) : Promise.resolve([]),
+    ]);
+    const discoveredItems = [];
+    for (const d of discovered) {
+      if (d.status === 'fulfilled' && Array.isArray(d.value)) {
+        discoveredItems.push(...d.value);
       }
+    }
+    pool = dedupeProviderPool([...persistedPool, ...discoveredItems]);
+    if (inlineImages?.length && hasGemini && !pool.some((m) => m.provider === 'google_gemini')) {
+      pool.unshift({
+        provider: 'google_gemini',
+        model: 'gemini-3.1-flash-lite',
+        endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+      });
     }
   }
 
-  const dedup = new Map();
-  for (const item of out) {
-    dedup.set(`${item.provider}|${item.model}|${item.endpoint}`, item);
-  }
-  const pool = [...dedup.values()].slice(0, 6);
+  pool = pool.slice(0, 6);
   if (!pool.length) return null;
 
   for (const item of pool) {
@@ -615,13 +695,13 @@ async function classifyWithAiProviders(db, env, { descriptor, tree, facets, docu
     }
   }
 
-  const hierarchyLines = tree.nodes.slice(0, 250).map(
-    (n) => `ID=${n.id} | Path="${n.fullPath}" | Type=${n.nodeType} | Leaf=${n.isLeaf ? 'yes' : 'no'}`,
-  );
+  const hierarchyLines = tree.nodes
+    .slice(0, 260)
+    .map((n) => `${n.id}|${n.fullPath}|${n.nodeType}|${n.isLeaf ? 1 : 0}`);
 
   const systemPrompt = [
     'أنت محرك التصنيف الأكاديمي الذكي لمنصة MEDBOT.',
-    'مهمتك: قراءة بيانات الملف الأكاديمي ومطابقته مع شجرة الأقسام المعتمدة أدناه باللغتين العربية والإنجليزية.',
+    'مهمتك: قراءة بيانات الملف الأكاديمي ومطابقته مع شجرة الأقسام المعتمدة أدناه (id|path|type|leaf) باللغتين العربية والإنجليزية.',
     'قاعدة أمنية صارمة: لا تخترع معرف قسم (matchedFolderId) غير موجود في القائمة. إذا كان القسم المناسب موجوداً، أرجع رقم ID الخاص به وثقة >= 0.78.',
     'إذا لم يوجد القسم المناسب في الشجرة، اجعل matchedFolderId: null واقترح المسار المطلوب في proposedSegments مع تحديد أقرب قسم أب موجود في closestParentId.',
     'أجب بصيغة JSON فقط بدون أي نص إضافي.',
@@ -656,36 +736,68 @@ async function classifyWithAiProviders(db, env, { descriptor, tree, facets, docu
     },
   });
 
-  for (const item of pool) {
-    const started = Date.now();
-    try {
-      const raw = await callAiProvider({
-        item,
-        prompt: userPrompt,
-        systemPrompt,
-        fetchImpl: fetch,
-        env: effectiveEnv,
-      });
-      const latency = Date.now() - started;
-      if (item.id) {
-        await aiRegistryMarkSuccess(db, item.id, latency).catch(() => {});
-        await aiUsageRecord(db, item.id, { userId: null, latencyMs: latency, success: true }).catch(() => {});
+  const tryPool = async (modelList) => {
+    for (const item of modelList) {
+      const started = Date.now();
+      try {
+        const raw = await callAiProvider({
+          item,
+          prompt: userPrompt,
+          systemPrompt,
+          fetchImpl: fetch,
+          env: effectiveEnv,
+          timeoutMs: 9000,
+          temperature: 0.1,
+          inlineImages: item.provider === 'google_gemini' ? inlineImages : null,
+        });
+        const latency = Date.now() - started;
+        if (item.id) {
+          await aiRegistryMarkSuccess(db, item.id, latency).catch(() => {});
+          await aiUsageRecord(db, item.id, { userId: null, latencyMs: latency, success: true }).catch(() => {});
+        }
+        const parsed = parseAiJsonObject(raw);
+        if (parsed && typeof parsed === 'object') {
+          return { ...parsed, provider: item.provider, model: item.model };
+        }
+      } catch (error) {
+        const [availability, auth, errorCategory] = classifyError(error);
+        if (item.id) {
+          await aiRegistryMarkFailure(db, item.id, errorCategory, availability, auth).catch(() => {});
+          await aiUsageRecord(db, item.id, {
+            userId: null,
+            latencyMs: Date.now() - started,
+            success: false,
+            errorCategory,
+          }).catch(() => {});
+        }
       }
-      const parsed = parseAiJsonObject(raw);
-      if (parsed && typeof parsed === 'object') {
-        return { ...parsed, provider: item.provider, model: item.model };
+    }
+    return null;
+  };
+
+  const firstAttempt = await tryPool(pool);
+  if (firstAttempt) return firstAttempt;
+
+  // Fallback: if all persisted models failed and we hadn't run discovery yet, discover once and retry new models
+  if (persistedPool.length > 0) {
+    const discovered = await Promise.allSettled([
+      hasGemini ? discoverGeminiModels(fetch, effectiveEnv) : Promise.resolve([]),
+      !inlineImages?.length && hasGroq ? discoverGroqModels(fetch, effectiveEnv) : Promise.resolve([]),
+      !inlineImages?.length && hasOpenRouter ? discoverOpenrouterModels(fetch, effectiveEnv) : Promise.resolve([]),
+    ]);
+    const triedKeys = new Set(pool.map((m) => `${m.provider}|${m.model}|${m.endpoint || ''}`));
+    const fresh = [];
+    for (const d of discovered) {
+      if (d.status === 'fulfilled' && Array.isArray(d.value)) {
+        for (const item of d.value) {
+          if (isModelSuitableForMedbot(item) && !triedKeys.has(`${item.provider}|${item.model}|${item.endpoint || ''}`)) {
+            fresh.push(item);
+          }
+        }
       }
-    } catch (error) {
-      const [availability, auth, errorCategory] = classifyError(error);
-      if (item.id) {
-        await aiRegistryMarkFailure(db, item.id, errorCategory, availability, auth).catch(() => {});
-        await aiUsageRecord(db, item.id, {
-          userId: null,
-          latencyMs: Date.now() - started,
-          success: false,
-          errorCategory,
-        }).catch(() => {});
-      }
+    }
+    if (fresh.length) {
+      return tryPool(fresh.slice(0, 4));
     }
   }
   return null;
@@ -752,7 +864,7 @@ export function buildProposedHierarchySegments(tree, closestParentId, facets, ai
  * Main AI Content Classifier entrypoint.
  *
  * Step 1-5: Evaluates filename, extension, caption, forward source, and batch context.
- * Step 6: Downloads and inspects document content ONLY when metadata is insufficient.
+ * Step 6: Downloads and inspects document content or scanned image ONLY when metadata is insufficient.
  */
 export async function classifyAcademicResource({
   db,
@@ -760,8 +872,9 @@ export async function classifyAcademicResource({
   bot = null,
   descriptor,
   batchContext = null,
+  preloadedTree = null,
 }) {
-  const tree = await loadAuthoritativeFolderTree(db);
+  const tree = preloadedTree || (await loadAuthoritativeFolderTree(db));
   const batchContextText = String(batchContext?.context_text || '').trim();
   const hintFolderId = batchContext?.hint_folder_id ? Number(batchContext.hint_folder_id) : null;
 
@@ -816,12 +929,7 @@ export async function classifyAcademicResource({
   ) {
     try {
       const rawContent = await bot.downloadFileText(descriptor.fileId);
-      // Extract readable Arabic/English text runs from the document header
-      const readable = String(rawContent || '')
-        .replace(/[^\p{L}\p{N}\s.,:;()-]+/gu, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 2000);
+      const readable = extractPdfMetadataAndReadableText(rawContent);
       if (readable.length >= 20) {
         inspectedContentExcerpt = readable;
         const enrichedCorpus = `${metadataCorpus}\n${readable}`;
@@ -853,10 +961,43 @@ export async function classifyAcademicResource({
     } catch {
       // Non-fatal if binary file cannot be downloaded or decoded in test/offline mode
     }
+  } else if (
+    (!resolvedFolderId || resolvedConfidence < AUTO_INSERT_CONFIDENCE_THRESHOLD) &&
+    descriptor.detectedType === 'photo' &&
+    bot?.downloadFileBytes &&
+    descriptor.fileId &&
+    (!descriptor.fileSize || descriptor.fileSize <= 4 * 1024 * 1024)
+  ) {
+    try {
+      const downloaded = await bot.downloadFileBytes(descriptor.fileId);
+      const rawBytes = downloaded?.bytes ?? downloaded;
+      const base64Data = bytesToBase64(rawBytes);
+      if (base64Data) {
+        const visionAi = await classifyWithAiProviders(db, env, {
+          descriptor,
+          tree,
+          facets,
+          documentExcerpt: '',
+          batchContextText,
+          inlineImages: [{ mimeType: descriptor.mimeType || 'image/jpeg', base64Data }],
+        });
+        if (visionAi) {
+          aiResult = visionAi;
+          inspectedContentExcerpt = '[vision_scan]';
+          if (visionAi.matchedFolderId && tree.byId.has(Number(visionAi.matchedFolderId))) {
+            resolvedFolderId = Number(visionAi.matchedFolderId);
+            resolvedConfidence = Number(visionAi.confidence || 0.82);
+            classificationSource = `ai_vision:${visionAi.provider || 'model'}`;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal in offline/test mode
+    }
   }
 
   const mergedFacets = {
-    college: aiResult?.college || env?.COLLEGE_ID || 'default',
+    college: 'default',
     level: aiResult?.level || facets.level || null,
     term: aiResult?.term || facets.term || null,
     block: aiResult?.block || facets.block || null,
@@ -918,4 +1059,71 @@ export async function classifyAcademicResource({
     proposedPathDisplay,
     reason,
   };
+}
+
+/**
+ * Concurrently classify a batch of extracted descriptors while sharing batch-level
+ * academic context (level, term, block, subject) across sibling items.
+ * Preserves exact input order in the returned array.
+ */
+export async function classifyBatchWithAi({
+  db,
+  env = {},
+  bot = null,
+  descriptors = [],
+  batchContext = null,
+  concurrency = 4,
+}) {
+  if (!Array.isArray(descriptors) || descriptors.length === 0) return [];
+  const tree = await loadAuthoritativeFolderTree(db);
+
+  // Pass 1: Extract shared batch academic hints from captions/filenames across the burst
+  const sharedContextParts = [];
+  if (batchContext?.context_text) sharedContextParts.push(String(batchContext.context_text).trim());
+  let inferredHintFolderId = batchContext?.hint_folder_id ? Number(batchContext.hint_folder_id) : null;
+
+  for (const desc of descriptors) {
+    const text = [desc?.originalFilename, desc?.caption, desc?.forwardChatTitle].filter(Boolean).join(' ');
+    const f = extractBilingualAcademicFacets(text, desc?.detectedType);
+    for (const val of [f.level, f.term, f.block, f.subject]) {
+      if (val && !sharedContextParts.includes(val)) {
+        sharedContextParts.push(val);
+      }
+    }
+    if (!inferredHintFolderId) {
+      const m = matchExistingHierarchyDeterministically(tree, text, f, null);
+      if (m.matchedFolderId && m.confidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD) {
+        inferredHintFolderId = m.matchedFolderId;
+      }
+    }
+  }
+
+  const enrichedBatchContext = {
+    ...(batchContext || {}),
+    context_text: sharedContextParts.join(' | ').slice(0, 500),
+    hint_folder_id: inferredHintFolderId,
+  };
+
+  // Pass 2: Classify items concurrently in bounded worker pool while preserving exact indices
+  const results = new Array(descriptors.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(Number(concurrency) || 4, descriptors.length));
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < descriptors.length) {
+      const idx = cursor++;
+      const descriptor = descriptors[idx];
+      results[idx] = await classifyAcademicResource({
+        db,
+        env,
+        bot,
+        descriptor,
+        batchContext: enrichedBatchContext,
+        preloadedTree: tree,
+      });
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
 }

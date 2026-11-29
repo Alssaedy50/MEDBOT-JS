@@ -11,8 +11,20 @@ import { t } from '../i18n.js';
 function esc(value) { return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 function keyboard(rows) { return { inline_keyboard: rows }; }
 function btn(text, callback_data) { return { text, callback_data }; }
-function icon(type) {
-  return ({ books:'📚', book:'📚', video:'🎥', audio:'🎧', mcq:'📝', summary:'📑', summaries:'📑', photo:'🖼', document:'📄', doc:'📄' }[String(type ?? '').toLowerCase()] ?? '📁');
+function folderIcon(type) {
+  const t = String(type ?? '').toLowerCase();
+  if (t === 'year' || t === 'level') return '🎓';
+  if (t === 'term' || t === 'semester') return '📅';
+  if (t === 'block' || t === 'module') return '🧩';
+  if (t === 'subject' || t === 'course') return '📚';
+  if (t === 'books' || t === 'book') return '📚';
+  if (t === 'video') return '🎥';
+  if (t === 'audio') return '🎧';
+  if (t === 'mcq') return '📝';
+  if (t === 'summary' || t === 'summaries') return '📑';
+  if (t === 'photo') return '🖼';
+  if (t === 'document' || t === 'doc') return '📄';
+  return '📁';
 }
 function contentIcon(type) {
   const value = String(type ?? '').toLowerCase();
@@ -35,7 +47,7 @@ export async function buildWorkerLibraryRoot(db, user) {
   const id = Number(user?.id); const lang = await language(db, id);
   if (await hidden(db, id)) return { text:'🛠 هذا القسم غير متاح مؤقتاً للصيانة أو التحديث.', reply_markup:keyboard([[btn('🏠 الرئيسية','home')]]) };
   const roots = await getFolders(db, 0);
-  const rows = roots.map(([folderId,name,nodeType]) => [btn(`${icon(nodeType)} ${String(name).slice(0,36)}`,`folder:${folderId}`)]);
+  const rows = roots.map(([folderId,name,nodeType]) => [btn(`${folderIcon(nodeType)} ${String(name).slice(0,36)}`,`folder:${folderId}`)]);
   rows.push([btn('🔎 بحث في الموارد','search')],[btn('🏠 الرئيسية','home')]);
   return { text: roots.length ? `${t('library_title',lang)}\n\n${t('library_pick_year',lang)}` : `${t('library_title',lang)}\n\n${t('library_empty',lang)}`, reply_markup:keyboard(rows) };
 }
@@ -45,10 +57,13 @@ export async function buildWorkerFolder(db,user,folderId) {
   const [, parentId, name, nodeType]=view.folder;
   const isRootContainer = (!parentId || Number(parentId) === 0) && view.children.length > 0 && String(nodeType || 'general') === 'general';
   const visibleFiles = isRootContainer ? [] : view.files;
-  const lines=[`${icon(nodeType)} <b>${esc(name)}</b>`,`📍 ${esc(view.breadcrumb)}`];
+  const lines=[`${folderIcon(nodeType)} <b>${esc(name)}</b>`,`📍 ${esc(view.breadcrumb)}`];
+  if (view.children.length || visibleFiles.length) {
+    lines.push(`📂 الأقسام: <b>${view.children.length}</b>  |  📄 الموارد: <b>${visibleFiles.length}</b>`);
+  }
   const rows=[];
   if(!view.children.length&&!visibleFiles.length) lines.push('',t('library_area_empty',lang));
-  for(const [id,n,type] of view.children) rows.push([btn(`${icon(type)} ${String(n).slice(0,36)}`,`folder:${id}`)]);
+  for(const [id,n,type] of view.children) rows.push([btn(`${folderIcon(type)} ${String(n).slice(0,36)}`,`folder:${id}`)]);
   for(const [id,title,,type] of visibleFiles) rows.push([btn(`${contentIcon(type)} ${String(title).slice(0,36)}`,`file:${id}`)]);
   rows.push([btn('⬅️ رجوع',`library:${view.parentId||0}`)],[btn('🔎 بحث في الموارد','search')],[btn('🏠 الرئيسية','home')]);
   return {text:lines.join('\n'),reply_markup:keyboard(rows)};

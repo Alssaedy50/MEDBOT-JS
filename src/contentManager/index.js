@@ -4,6 +4,10 @@
 
 import { get, run } from '../db/d1/core.js';
 import {
+  deleteSingleCollegeSecret,
+  validateAiSecretName,
+} from '../security/workerSecretVault.js';
+import {
   assertOwnerStructureAuthorization,
   CONTENT_MANAGER_SCHEMA_STATEMENTS,
   ensureContentManagerSchema,
@@ -22,8 +26,10 @@ import {
   buildCleanAcademicTitle,
   buildProposedHierarchySegments,
   classifyAcademicResource,
+  classifyBatchWithAi,
   computeResourceContentHash,
   detectFileTypeFromNameAndMime,
+  detectResourceSequenceAndRevision,
   extractBilingualAcademicFacets,
   extractTelegramResourceDescriptor,
   loadAuthoritativeFolderTree,
@@ -79,9 +85,11 @@ export {
   buildProposedHierarchySegments,
   buildUnauthorizedContentManagerNotice,
   classifyAcademicResource,
+  classifyBatchWithAi,
   computeResourceContentHash,
   CONTENT_MANAGER_SCHEMA_STATEMENTS,
   detectFileTypeFromNameAndMime,
+  detectResourceSequenceAndRevision,
   ensureContentManagerSchema,
   executeOwnerApprovalDecision,
   extractBilingualAcademicFacets,
@@ -364,6 +372,40 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
   }
 
   if (data === 'cm_ai') {
+    const screen = await buildAiConfigScreen(db, ctx.from, env);
+    await ctx.answer();
+    return ctx.editMessageText(screen.text, { reply_markup: screen.reply_markup, parse_mode: 'HTML' });
+  }
+
+  if (data.startsWith('cm_key_set:')) {
+    const rawKeyName = data.slice('cm_key_set:'.length);
+    try {
+      const validName = validateAiSecretName(rawKeyName);
+      ctx.userData.cm_waiting_secret_name = validName;
+      await ctx.answer();
+      return ctx.editMessageText(
+        `🔑 <b>إعداد وتشفير مفتاح ${validName}</b>\n\n` +
+          `أرسل الآن قيمة المفتاح في رسالة نصية مباشرة.\n` +
+          `🛡 <i>سيتم حذف رسالتك تلقائياً وتشفير المفتاح بـ AES-256-GCM داخل قاعدة البيانات.</i>`,
+        {
+          reply_markup: { inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'cm_ai' }]] },
+          parse_mode: 'HTML',
+        },
+      );
+    } catch {
+      await ctx.answer();
+      return null;
+    }
+  }
+
+  if (data.startsWith('cm_key_del:')) {
+    const rawKeyName = data.slice('cm_key_del:'.length);
+    try {
+      const validName = validateAiSecretName(rawKeyName);
+      await deleteSingleCollegeSecret(db, validName);
+    } catch {
+      // Ignore invalid name
+    }
     const screen = await buildAiConfigScreen(db, ctx.from, env);
     await ctx.answer();
     return ctx.editMessageText(screen.text, { reply_markup: screen.reply_markup, parse_mode: 'HTML' });

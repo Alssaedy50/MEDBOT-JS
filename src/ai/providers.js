@@ -82,16 +82,40 @@ async function throwForResponse(provider, response) {
 }
 
 /** Gemini `generateContent`. Returns the concatenated text parts. */
-export async function geminiRequest({ item, prompt, systemPrompt = SYSTEM_PROMPT, fetchImpl = fetch, env }) {
+export async function geminiRequest({
+  item,
+  prompt,
+  systemPrompt = SYSTEM_PROMPT,
+  fetchImpl = fetch,
+  env,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  temperature = 0.2,
+  inlineImages = null,
+}) {
+  const userParts = [];
+  if (Array.isArray(inlineImages)) {
+    for (const img of inlineImages) {
+      if (img?.base64Data && img?.mimeType) {
+        userParts.push({
+          inline_data: {
+            mime_type: String(img.mimeType),
+            data: String(img.base64Data),
+          },
+        });
+      }
+    }
+  }
+  userParts.push({ text: prompt });
+
   const response = await fetchImpl(geminiEndpoint(item), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyFor('google_gemini', env) },
     body: JSON.stringify({
       system_instruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.2, maxOutputTokens: MAX_OUTPUT_TOKENS },
+      contents: [{ role: 'user', parts: userParts }],
+      generationConfig: { temperature, maxOutputTokens: MAX_OUTPUT_TOKENS },
     }),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!response.ok) await throwForResponse('Gemini', response);
@@ -117,6 +141,8 @@ export async function openAiCompatibleRequest({
   systemPrompt = SYSTEM_PROMPT,
   fetchImpl = fetch,
   env,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  temperature = 0.2,
 }) {
   const provider = item.provider;
   const apiKey = keyFor(provider, env);
@@ -140,10 +166,10 @@ export async function openAiCompatibleRequest({
         { role: 'system', content: systemPrompt },
         { role: 'user', content: prompt },
       ],
-      temperature: 0.2,
+      temperature,
       max_tokens: MAX_OUTPUT_TOKENS,
     }),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!response.ok) await throwForResponse(provider, response);
@@ -161,12 +187,21 @@ export async function openAiCompatibleRequest({
 }
 
 /** Route to the right adapter for `item.provider`. */
-export async function request({ item, prompt, systemPrompt = SYSTEM_PROMPT, fetchImpl = fetch, env }) {
+export async function request({
+  item,
+  prompt,
+  systemPrompt = SYSTEM_PROMPT,
+  fetchImpl = fetch,
+  env,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  temperature = 0.2,
+  inlineImages = null,
+}) {
   if (item.provider === 'google_gemini') {
-    return geminiRequest({ item, prompt, systemPrompt, fetchImpl, env });
+    return geminiRequest({ item, prompt, systemPrompt, fetchImpl, env, timeoutMs, temperature, inlineImages });
   }
   if (item.provider === 'groq' || item.provider === 'openrouter') {
-    return openAiCompatibleRequest({ item, prompt, systemPrompt, fetchImpl, env });
+    return openAiCompatibleRequest({ item, prompt, systemPrompt, fetchImpl, env, timeoutMs, temperature });
   }
   throw new Error(`Unsupported AI provider: ${item.provider}`);
 }

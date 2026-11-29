@@ -11,7 +11,10 @@ import { all, get } from '../db/d1/core.js';
 import { aiRegistryGetAll, aiUsageStats } from '../db/d1/aiRegistry.js';
 import { getFolders } from '../db/d1/registry.js';
 import { hasKey } from '../ai/providers.js';
-import { getCollegeSecretsMap } from '../platform/registry.js';
+import {
+  getSingleCollegeSecretsMap,
+  listSingleCollegeSecrets,
+} from '../security/workerSecretVault.js';
 import { resolveWorkerArchiveChannelAsync } from '../telegram/workerAdmin.js';
 import { ensureContentManagerSchema, isStrictPlatformOwner } from './schema.js';
 import { normalizeChatIdentifier } from './pipeline.js';
@@ -505,7 +508,8 @@ export async function buildAiConfigScreen(db, user, env = {}) {
   if (!(await isStrictPlatformOwner(db, user?.id, env))) {
     return buildUnauthorizedContentManagerNotice();
   }
-  const secrets = await getCollegeSecretsMap(db, env, env?.COLLEGE_ID || 'default').catch(() => ({}));
+  const secrets = await getSingleCollegeSecretsMap(db, env).catch(() => ({}));
+  const storedSecrets = await listSingleCollegeSecrets(db, env).catch(() => []);
   const effectiveEnv = { ...env, ...secrets };
 
   const geminiOk = hasKey('google_gemini', effectiveEnv);
@@ -513,28 +517,37 @@ export async function buildAiConfigScreen(db, user, env = {}) {
   const openrouterOk = hasKey('openrouter', effectiveEnv);
   const models = await aiRegistryGetAll(db).catch(() => []);
 
+  const storedByName = new Map(storedSecrets.map((s) => [s.name, s.masked]));
+
   const lines = [
     '🤖 <b>إعدادات مزودي الذكاء الاصطناعي (AI Content Classifier)</b>',
     '━━━━━━━━━━━━━━━━━━',
-    `• <b>Google Gemini:</b> ${geminiOk ? '✅ متصل ومفعل' : '⚪️ غير مضبوط'}`,
-    `• <b>Groq Cloud:</b> ${groqOk ? '✅ متصل ومفعل' : '⚪️ غير مضبوط'}`,
-    `• <b>OpenRouter:</b> ${openrouterOk ? '✅ متصل ومفعل' : '⚪️ غير مضبوط'}`,
+    `• <b>Google Gemini:</b> ${geminiOk ? `✅ متصل ومفعل${storedByName.has('GEMINI_API_KEY') ? ` (<code>${esc(storedByName.get('GEMINI_API_KEY'))}</code>)` : ''}` : '⚪️ غير مضبوط'}`,
+    `• <b>Groq Cloud:</b> ${groqOk ? `✅ متصل ومفعل${storedByName.has('GROQ_API_KEY') ? ` (<code>${esc(storedByName.get('GROQ_API_KEY'))}</code>)` : ''}` : '⚪️ غير مضبوط'}`,
+    `• <b>OpenRouter:</b> ${openrouterOk ? `✅ متصل ومفعل${storedByName.has('OPENROUTER_API_KEY') ? ` (<code>${esc(storedByName.get('OPENROUTER_API_KEY'))}</code>)` : ''}` : '⚪️ غير مضبوط'}`,
     `• <b>القاموس الأكاديمي ثنائي اللغة (AR/EN):</b> ✅ نشط دائماً`,
     '',
     `📊 النماذج المسجلة في السجل: <b>${models.length}</b>`,
     ...models.slice(0, 6).map((m) => `  - <code>${esc(m[1])}/${esc(m[2])}</code> [${esc(m[4] || 'READY')}]`),
   ];
 
+  const rows = [
+    [
+      btn('🔑 مفتاح Gemini', 'cm_key_set:GEMINI_API_KEY'),
+      btn('🔑 مفتاح Groq', 'cm_key_set:GROQ_API_KEY'),
+    ],
+    [btn('🔑 مفتاح OpenRouter', 'cm_key_set:OPENROUTER_API_KEY')],
+  ];
+  if (storedSecrets.length > 0) {
+    rows.push(
+      storedSecrets.map((s) => btn(`🗑 حذف ${s.name.replace('_API_KEY', '')}`, `cm_key_del:${s.name}`)),
+    );
+  }
+  rows.push([btn('⬅️ لوحة التحكم الرئيسية', 'cm_home')]);
+
   return {
     text: lines.join('\n'),
-    reply_markup: kb([
-      [
-        btn('🔑 مفتاح Gemini', 'cs_key_set:GEMINI_API_KEY'),
-        btn('🔑 مفتاح Groq', 'cs_key_set:GROQ_API_KEY'),
-      ],
-      [btn('🔑 مفتاح OpenRouter', 'cs_key_set:OPENROUTER_API_KEY')],
-      [btn('⬅️ لوحة التحكم الرئيسية', 'cm_home')],
-    ]),
+    reply_markup: kb(rows),
   };
 }
 

@@ -44,7 +44,11 @@ import {
 import { recordNotification, getNotifications } from '../db/d1/notifications.js';
 import { aiUsageStats, aiRegistryGetAll } from '../db/d1/aiRegistry.js';
 import { adminHasScopes, folderInAdminScope } from '../db/d1/scopes.js';
-import { markChannelPostPublished } from '../storage/googleDrive.js';
+const publishedArchivePosts = new Map();
+function markChannelPostPublished(key, messageId = null) {
+  if (!key) return;
+  publishedArchivePosts.set(String(key), messageId ?? true);
+}
 import {
   FEATURES,
   FEATURE_LABELS,
@@ -1857,16 +1861,16 @@ export async function buildWorkerSettingsAdmin(db, user) {
       `📬 <b>نص التواصل:</b>\n${esc(String(contact).slice(0, 160))}`,
     reply_markup: kb([
       [
-        btn('📡 إدخال/ربط قناة البوت', 'cs_archive'),
-        btn('🔑 مفاتيح الذكاء الاصطناعي والـ AI', 'cs_menu'),
+        btn('📡 إعداد قناة الأرشيف', 'admin_archive'),
+        btn('🔑 مفاتيح الذكاء الاصطناعي', 'cm_ai'),
       ],
       [
-        btn('🔑 مفتاح Gemini AI', 'cs_key_set:GEMINI_API_KEY'),
-        btn('🔑 مفتاح Groq AI', 'cs_key_set:GROQ_API_KEY'),
+        btn('🔑 مفتاح Gemini AI', 'cm_key_set:GEMINI_API_KEY'),
+        btn('🔑 مفتاح Groq AI', 'cm_key_set:GROQ_API_KEY'),
       ],
       [
-        btn('🔑 مفتاح OpenRouter', 'cs_key_set:OPENROUTER_API_KEY'),
-        btn('🤖 مزامنة هوية البوت', 'cs_profile'),
+        btn('🔑 مفتاح OpenRouter', 'cm_key_set:OPENROUTER_API_KEY'),
+        btn('🧠 إدارة المحتوى الذكية', 'cm_home'),
       ],
       [btn('✏️ تعديل اسم البوت/الكلية', 'admin_set_edit:platform_name')],
       [

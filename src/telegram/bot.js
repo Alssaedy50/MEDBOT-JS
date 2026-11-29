@@ -49,23 +49,14 @@ import {
   startInteractiveUploadWizard,
 } from '../storage/dualUploadInteractive.js';
 import {
-  COLLEGE_SETUP_PREFIXES,
-  PLATFORM_OWNER_PREFIXES,
-  buildCollegeSetupMenu,
-  buildPlatformOwnerHub,
-  handleCollegeSetupCallback,
-  handleCollegeSetupText,
-  handlePlatformOwnerCallback,
-  handlePlatformOwnerText,
-  verifyUserPlatformMembership,
-} from '../platform/index.js';
-import {
+  buildAiConfigScreen,
   buildChannelsConfigScreen,
   buildContentManagerHome,
   handleContentManagerCallback,
   isStrictPlatformOwner,
   registerAuthorizedInputSource,
 } from '../contentManager/index.js';
+import { setSingleCollegeSecret } from '../security/workerSecretVault.js';
 
 function getSqliteD1Adapter() {
   return {
@@ -184,9 +175,6 @@ export function registerHandlers() {
   registerRoute({ name: 'backup', prefixes: ['backup_menu', 'backup_chat', 'backup_channel'], handler: backupRoute });
   registerRoute({ name: 'dualUpload', prefixes: ['du_'], handler: dualUploadCallbackRoute });
   registerRoute({ name: 'contentManager', prefixes: ['cm_'], handler: contentManagerCallbackRoute });
-  registerRoute({ name: 'collegeSetup', prefixes: COLLEGE_SETUP_PREFIXES, handler: collegeSetupCallbackRoute });
-  registerRoute({ name: 'platformOwner', prefixes: PLATFORM_OWNER_PREFIXES, handler: platformOwnerCallbackRoute });
-  registerRoute({ name: 'platformMembership', prefixes: ['verify_platform_sub'], handler: platformMembershipCallbackRoute });
   registerRoute({ name: 'secrets', prefixes: secrets.ADMIN_SECRET_PREFIXES, handler: secrets.handleSecretCallback });
   registerRoute({ name: 'bundle', prefixes: ['bundle_confirm'], handler: bundleRoute });
   registerRoute({ name: 'noop', prefixes: ['noop'], handler: noopRoute });
@@ -201,8 +189,6 @@ export function registerHandlers() {
   // ---- Text handlers (workflow state consumers) -------------------
   // Order matters: the most specific armed workflow first, so a typed title is
   // never consumed by a broader flow.
-  registerTextHandler('platformOwnerWizard', handlePlatformOwnerWizardText);
-  registerTextHandler('collegeSetupWizard', handleCollegeSetupWizardText);
   registerTextHandler('contentManagerInput', handleContentManagerInputText);
   registerTextHandler('dualUploadWizard', handleDualUploadWizardText);
   registerTextHandler('news', news.handleNewsText);
@@ -283,8 +269,6 @@ export function registerHandlers() {
   registerCommand('restore', restoreCommand);
   registerCommand('secrets', secretsCommand);
   registerCommand('bundle', bundleCommand);
-  registerCommand('platform', platformCommand);
-  registerCommand('setup', setupCommand);
   registerCommand('content_ai', contentAiCommand);
   registerCommand('cancel', cancelCommand);
   registerCommand('text', unhandledText);
@@ -382,80 +366,37 @@ async function contentManagerCallbackRoute(ctx) {
   await handleContentManagerCallback(wrappedCtx, ctx.bot, process.env);
 }
 
-async function collegeSetupCallbackRoute(ctx) {
-  const d1Adapter = getSqliteD1Adapter();
-  const wrappedCtx = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, {
-    db: d1Adapter,
-    chatId: ctx.chatId ?? ctx.from?.id,
-  });
-  await handleCollegeSetupCallback(wrappedCtx, ctx.bot, process.env);
-}
-
-async function platformOwnerCallbackRoute(ctx) {
-  const d1Adapter = getSqliteD1Adapter();
-  const wrappedCtx = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, {
-    db: d1Adapter,
-    chatId: ctx.chatId ?? ctx.from?.id,
-  });
-  await handlePlatformOwnerCallback(wrappedCtx, ctx.bot, process.env);
-}
-
-async function platformMembershipCallbackRoute(ctx) {
-  const d1Adapter = getSqliteD1Adapter();
-  const check = await verifyUserPlatformMembership({
-    platformDb: d1Adapter,
-    userId: ctx.from?.id,
-    env: process.env,
-    collegeBot: ctx.bot,
-    forceRefresh: true,
-  });
-  await ctx.answer();
-  if (!check.allowed) {
-    await ctx.editMessageText(
-      `⚠️ <b>لم يتم العثور على اشتراكك في القناة المركزية بعد!</b>\nيرجى الانضمام للقناة أولاً ثم الضغط على زر التحقق مرة أخرى.\n\n${check.text}`,
-      { reply_markup: check.reply_markup, parse_mode: 'HTML' },
-    );
-    return;
-  }
-  await homeUi.showHome(ctx);
-}
-
-async function handlePlatformOwnerWizardText(ctx) {
-  if (ctx.kind !== 'message') return false;
-  const text = String(ctx.text ?? '').trim();
-  if (!text || text.startsWith('/')) return false;
-  const d1Adapter = getSqliteD1Adapter();
-  const wrappedCtx = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, {
-    db: d1Adapter,
-    chatId: ctx.chatId ?? ctx.from?.id,
-  });
-  return handlePlatformOwnerText(wrappedCtx, ctx.bot, process.env);
-}
-
-async function handleCollegeSetupWizardText(ctx) {
-  if (ctx.kind !== 'message') return false;
-  const text = String(ctx.text ?? '').trim();
-  if (!text || text.startsWith('/')) return false;
-  const d1Adapter = getSqliteD1Adapter();
-  const wrappedCtx = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, {
-    db: d1Adapter,
-    chatId: ctx.chatId ?? ctx.from?.id,
-  });
-  return handleCollegeSetupText(wrappedCtx, ctx.bot, process.env);
-}
-
-async function platformCommand(ctx) {
-  const d1Adapter = getSqliteD1Adapter();
-  const hub = await buildPlatformOwnerHub(d1Adapter, ctx.from, process.env);
-  await ctx.reply(hub.text, { reply_markup: hub.reply_markup, parse_mode: 'HTML' });
-}
-
 async function handleContentManagerInputText(ctx) {
-  if (ctx.kind !== 'message' || !ctx.userData?.cm_waiting_input_channel) return false;
+  if (ctx.kind !== 'message') return false;
+  const waitingSecret = ctx.userData?.cm_waiting_secret_name;
+  const waitingChannel = ctx.userData?.cm_waiting_input_channel;
+  if (!waitingSecret && !waitingChannel) return false;
   const text = String(ctx.text ?? '').trim();
   if (!text || text.startsWith('/')) return false;
   const d1Adapter = getSqliteD1Adapter();
   if (!(await isStrictPlatformOwner(d1Adapter, ctx.from?.id, process.env))) return false;
+
+  if (waitingSecret) {
+    ctx.userData.cm_waiting_secret_name = null;
+    if (ctx.message?.message_id && ctx.bot?.deleteMessage) {
+      await ctx.bot.deleteMessage(ctx.chatId ?? ctx.from.id, ctx.message.message_id).catch(() => {});
+    }
+    try {
+      const saved = await setSingleCollegeSecret(d1Adapter, process.env, waitingSecret, text);
+      const screen = await buildAiConfigScreen(d1Adapter, ctx.from, process.env);
+      await ctx.reply(
+        `✅ <b>تم حفظ وتشفير مفتاح ${saved.name} بنجاح!</b> (<code>${saved.masked}</code>)\n\n${screen.text}`,
+        { reply_markup: screen.reply_markup, parse_mode: 'HTML' },
+      );
+    } catch {
+      await ctx.reply('⚠️ تعذر حفظ المفتاح؛ تأكد من أنه قيمة صالحة ثم حاول مرة أخرى.', {
+        reply_markup: { inline_keyboard: [[{ text: '🤖 إعدادات الذكاء الاصطناعي', callback_data: 'cm_ai' }]] },
+        parse_mode: 'HTML',
+      });
+    }
+    return true;
+  }
+
   ctx.userData.cm_waiting_input_channel = false;
   const fwdChat =
     ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.sender_chat;
@@ -476,12 +417,6 @@ async function handleContentManagerInputText(ctx) {
     parse_mode: 'HTML',
   });
   return true;
-}
-
-async function setupCommand(ctx) {
-  const d1Adapter = getSqliteD1Adapter();
-  const setupMenu = await buildCollegeSetupMenu(d1Adapter, d1Adapter, ctx.from, process.env);
-  await ctx.reply(setupMenu.text, { reply_markup: setupMenu.reply_markup, parse_mode: 'HTML' });
 }
 
 async function contentAiCommand(ctx) {

@@ -15,13 +15,16 @@ import {
   assertOwnerStructureAuthorization,
   ensureContentManagerSchema,
   isStrictPlatformOwner,
+  normalizeAcademicToken,
   ownerCreateAcademicHierarchyChain,
   recordContentManagerAudit,
   resolveOwnerTelegramId,
 } from './schema.js';
 import {
   classifyAcademicResource,
+  classifyBatchWithAi,
   computeResourceContentHash,
+  detectResourceSequenceAndRevision,
   extractTelegramResourceDescriptor,
   toStorageFileType,
 } from './classifier.js';
@@ -274,8 +277,21 @@ export async function resolveOrUpdateBatchContext(
 
 /**
  * Check if a resource is a duplicate of an already-inserted content item or active job.
+ * Allows explicit revisions (`v2`, `محدث`, `تعديل`) with new Telegram file IDs while
+ * preventing exact file duplicates and identical normalized titles within the same folder.
  */
-export async function findDuplicateResource(db, { collegeId = 'default', fileId, fileUniqueId, contentHash }) {
+export async function findDuplicateResource(
+  db,
+  {
+    collegeId = 'default',
+    fileId,
+    fileUniqueId,
+    contentHash,
+    folderId = null,
+    cleanTitle = '',
+    descriptor = null,
+  },
+) {
   // 1. Check `ingestion_jobs` by file_unique_id or content_hash or file_id
   if (fileUniqueId) {
     const jobByUid = await get(
@@ -325,6 +341,30 @@ export async function findDuplicateResource(db, { collegeId = 'default', fileId,
         duplicateOfContentId: jobByHash[1] ? Number(jobByHash[1]) : null,
         existingTitle: jobByHash[2],
       };
+    }
+  }
+
+  // 2. Smart same-folder normalized title collision guard (skip if explicitly revised `v2`/`محدث`)
+  if (folderId && cleanTitle) {
+    const revInfo = detectResourceSequenceAndRevision(descriptor || {}, cleanTitle);
+    const normIncoming = normalizeAcademicToken(cleanTitle);
+    if (!revInfo.isRevision && normIncoming.length >= 6) {
+      const existingRows = await all(
+        db,
+        'SELECT id, title FROM content WHERE folder_id = ? ORDER BY id DESC LIMIT 100',
+        [Number(folderId)],
+      ).catch(() => []);
+      for (const [cid, cTitle] of existingRows) {
+        if (normalizeAcademicToken(cTitle || '') === normIncoming) {
+          return {
+            isDuplicate: true,
+            reason: 'duplicate_folder_title',
+            duplicateOfJobId: null,
+            duplicateOfContentId: Number(cid),
+            existingTitle: cTitle,
+          };
+        }
+      }
     }
   }
 
@@ -744,6 +784,42 @@ export async function ingestTelegramAcademicMessage({
     );
 
     if (classification.status === 'matched' && classification.matchedFolderId) {
+      // Check smart same-folder title duplicate guard before inserting
+      const folderDup = await findDuplicateResource(db, {
+        collegeId,
+        folderId: classification.matchedFolderId,
+        cleanTitle: classification.cleanTitle,
+        descriptor,
+      });
+      if (folderDup.isDuplicate) {
+        await run(
+          db,
+          `UPDATE ingestion_jobs
+           SET status = 'duplicate',
+               status_reason = ?,
+               matched_folder_id = ?,
+               duplicate_of_content_id = ?,
+               clean_title = ?,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`,
+          [
+            folderDup.reason,
+            Number(classification.matchedFolderId),
+            folderDup.duplicateOfContentId,
+            folderDup.existingTitle || classification.cleanTitle,
+            jobId,
+          ],
+        );
+        return {
+          ok: true,
+          status: 'duplicate',
+          jobId,
+          reason: folderDup.reason,
+          existingTitle: folderDup.existingTitle,
+          duplicateOfContentId: folderDup.duplicateOfContentId,
+        };
+      }
+
       // Update batch hint_folder_id so subsequent generic files in the same burst inherit this section
       await run(
         db,
@@ -892,20 +968,370 @@ export async function ingestTelegramAcademicMessage({
 }
 
 /**
- * Process a batch of Telegram messages/posts sequentially in their exact arrival order.
+ * Process a batch of Telegram messages/posts with high-speed concurrent AI classification
+ * followed by strictly sequential DB insertion and Archive Channel publishing in exact
+ * arrival order (`0 .. N-1`).
  */
-export async function ingestTelegramBatch({ db, bot = null, env = {}, messages = [] }) {
-  const results = [];
-  for (const msg of messages) {
-    const res = await ingestTelegramAcademicMessage({
-      db,
-      bot,
-      env,
-      message: msg,
-      notifyOwnerChatOnAutoInsert: false,
-    });
-    results.push(res);
+export async function ingestTelegramBatch({
+  db,
+  bot = null,
+  env = {},
+  messages = [],
+  concurrency = 4,
+  notifyOwnerChatOnAutoInsert = false,
+}) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  if (messages.length === 1) {
+    return [
+      await ingestTelegramAcademicMessage({
+        db,
+        bot,
+        env,
+        message: messages[0],
+        notifyOwnerChatOnAutoInsert,
+      }),
+    ];
   }
+
+  await ensureContentManagerSchema(db);
+  const collegeId = String(env?.COLLEGE_ID || 'default');
+  const results = new Array(messages.length);
+  const candidates = [];
+
+  // Phase 1 (Pre-screen in arrival order): auth checks, context headers, descriptor extraction, early exact dedupe
+  const authCache = new Map();
+  let activeChatContext = null;
+
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if (!message || typeof message !== 'object') {
+      results[i] = { ok: false, status: 'ignored', reason: 'empty_message' };
+      continue;
+    }
+
+    if (await isOwnArchiveMessage(db, message, env)) {
+      results[i] = { ok: false, status: 'ignored_archive_self', reason: 'own_archive_message' };
+      continue;
+    }
+
+    const chat = message.chat || {};
+    const from = message.from || null;
+    const authKey = `${chat?.id ?? ''}:${from?.id ?? ''}:${chat?.type ?? ''}`;
+    let authorized = authCache.get(authKey);
+    if (authorized === undefined) {
+      authorized = await isAuthorizedInputSource(db, { chat, from }, env);
+      authCache.set(authKey, authorized);
+    }
+    if (!authorized) {
+      await recordContentManagerAudit(db, {
+        actorId: from?.id ?? null,
+        actorRole: 'unauthorized',
+        action: 'security.unauthorized_input_source_ignored',
+        targetType: 'chat',
+        targetId: chat?.id ?? null,
+        details: { chatTitle: chat?.title || null, chatType: chat?.type || null },
+      });
+      results[i] = { ok: false, status: 'unauthorized_source', reason: 'unauthorized_channel_or_user' };
+      continue;
+    }
+
+    const rawText = String(message.text || '').trim();
+    const isMedia = Boolean(
+      message.document ||
+        (Array.isArray(message.photo) && message.photo.length) ||
+        message.video ||
+        message.video_note ||
+        message.audio ||
+        message.voice,
+    );
+    if (!isMedia && rawText && /^(?:#دفعة|#سياق|دفعة\s*:|سياق\s*:|batch\s*:)/i.test(rawText)) {
+      const cleanedCtx = rawText.replace(/^(?:#دفعة|#سياق|دفعة\s*:|سياق\s*:|batch\s*:)\s*/i, '').trim();
+      const ctx = await resolveOrUpdateBatchContext(db, {
+        chatId: chat.id,
+        collegeId,
+        caption: cleanedCtx,
+        isContextOnlyText: true,
+      });
+      activeChatContext = ctx;
+      results[i] = {
+        ok: true,
+        status: 'batch_context_updated',
+        batchId: ctx.batch_id,
+        contextText: ctx.context_text,
+      };
+      continue;
+    }
+
+    const descriptor = extractTelegramResourceDescriptor(message);
+    if (!descriptor) {
+      results[i] = { ok: false, status: 'ignored', reason: 'no_extractable_resource' };
+      continue;
+    }
+
+    const batchContext = await resolveOrUpdateBatchContext(db, {
+      chatId: chat.id,
+      collegeId,
+      mediaGroupId: descriptor.mediaGroupId,
+      caption: descriptor.caption,
+      isContextOnlyText: false,
+    });
+    activeChatContext = batchContext;
+
+    const contentHash = await computeResourceContentHash(descriptor);
+    const dup = await findDuplicateResource(db, {
+      collegeId,
+      fileId: descriptor.fileId,
+      fileUniqueId: descriptor.fileUniqueId,
+      contentHash,
+    });
+
+    if (dup.isDuplicate) {
+      const dupInsert = await run(
+        db,
+        `INSERT INTO ingestion_jobs (
+          college_id, batch_id, sequence_no, update_id, source_chat_id, source_chat_title,
+          source_message_id, media_group_id, actor_id, file_id, file_unique_id, content_hash,
+          original_filename, detected_type, mime_type, file_size, caption, clean_title,
+          status, status_reason, duplicate_of_content_id, duplicate_of_job_id, attempts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'duplicate', ?, ?, ?, 1)`,
+        [
+          collegeId,
+          batchContext.batch_id,
+          batchContext.sequence_no,
+          null,
+          String(chat.id),
+          chat.title || null,
+          message.message_id || null,
+          descriptor.mediaGroupId,
+          from?.id ?? null,
+          descriptor.fileId,
+          descriptor.fileUniqueId,
+          contentHash,
+          descriptor.originalFilename,
+          descriptor.detectedType,
+          descriptor.mimeType,
+          descriptor.fileSize,
+          descriptor.caption || null,
+          dup.existingTitle || descriptor.originalFilename,
+          dup.reason,
+          dup.duplicateOfContentId,
+          dup.duplicateOfJobId,
+        ],
+      );
+      const dupJobId = Number(dupInsert?.lastInsertRowid ?? dupInsert?.meta?.last_row_id ?? 0);
+      results[i] = {
+        ok: true,
+        status: 'duplicate',
+        jobId: dupJobId,
+        reason: dup.reason,
+        existingTitle: dup.existingTitle,
+        duplicateOfContentId: dup.duplicateOfContentId,
+      };
+      continue;
+    }
+
+    candidates.push({
+      index: i,
+      message,
+      chat,
+      from,
+      descriptor,
+      batchContext,
+      contentHash,
+    });
+  }
+
+  if (candidates.length === 0) {
+    return results;
+  }
+
+  // Phase 2 (Parallel Bounded AI & Bilingual Classification with shared batch context)
+  const classifications = await classifyBatchWithAi({
+    db,
+    env,
+    bot,
+    descriptors: candidates.map((c) => c.descriptor),
+    batchContext: activeChatContext || candidates[0].batchContext,
+    concurrency,
+  });
+
+  // Phase 3 (Strictly Sequential Ordered Persistence & Archive Sync in exact arrival order)
+  for (let k = 0; k < candidates.length; k++) {
+    const item = candidates[k];
+    const classification = classifications[k];
+    const { index, message, chat, from, descriptor, batchContext, contentHash } = item;
+
+    const jobInsert = await run(
+      db,
+      `INSERT INTO ingestion_jobs (
+        college_id, batch_id, sequence_no, update_id, source_chat_id, source_chat_title,
+        source_message_id, media_group_id, actor_id, file_id, file_unique_id, content_hash,
+        original_filename, detected_type, mime_type, file_size, caption, extracted_metadata,
+        clean_title, confidence, classification_source, status, attempts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', 1)`,
+      [
+        collegeId,
+        batchContext.batch_id,
+        batchContext.sequence_no,
+        null,
+        String(chat.id),
+        chat.title || null,
+        message.message_id || null,
+        descriptor.mediaGroupId,
+        from?.id ?? null,
+        descriptor.fileId,
+        descriptor.fileUniqueId,
+        contentHash,
+        descriptor.originalFilename,
+        descriptor.detectedType,
+        descriptor.mimeType,
+        descriptor.fileSize,
+        descriptor.caption || null,
+        JSON.stringify(classification.extractedMetadata || {}),
+        classification.cleanTitle,
+        classification.confidence,
+        classification.classificationSource,
+      ],
+    );
+    const jobId = Number(jobInsert?.lastInsertRowid ?? jobInsert?.meta?.last_row_id ?? 0);
+
+    try {
+      if (classification.status === 'matched' && classification.matchedFolderId) {
+        const folderDup = await findDuplicateResource(db, {
+          collegeId,
+          folderId: classification.matchedFolderId,
+          cleanTitle: classification.cleanTitle,
+          descriptor,
+        });
+        if (folderDup.isDuplicate) {
+          await run(
+            db,
+            `UPDATE ingestion_jobs
+             SET status = 'duplicate',
+                 status_reason = ?,
+                 matched_folder_id = ?,
+                 duplicate_of_content_id = ?,
+                 clean_title = ?,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`,
+            [
+              folderDup.reason,
+              Number(classification.matchedFolderId),
+              folderDup.duplicateOfContentId,
+              folderDup.existingTitle || classification.cleanTitle,
+              jobId,
+            ],
+          );
+          results[index] = {
+            ok: true,
+            status: 'duplicate',
+            jobId,
+            reason: folderDup.reason,
+            existingTitle: folderDup.existingTitle,
+            duplicateOfContentId: folderDup.duplicateOfContentId,
+          };
+          continue;
+        }
+
+        await run(
+          db,
+          'UPDATE ingestion_batch_contexts SET hint_folder_id = ? WHERE chat_id = ?',
+          [Number(classification.matchedFolderId), String(chat.id)],
+        ).catch(() => {});
+
+        const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
+          jobId,
+          folderId: classification.matchedFolderId,
+          cleanTitle: classification.cleanTitle,
+          fileId: descriptor.fileId,
+          detectedType: descriptor.detectedType,
+          originalFilename: descriptor.originalFilename,
+          extractedMetadata: classification.extractedMetadata,
+          actorId: from?.id ?? null,
+          sourceType: 'ai_auto',
+        });
+
+        results[index] = {
+          ok: true,
+          status: 'inserted',
+          jobId,
+          batchId: batchContext.batch_id,
+          sequenceNo: batchContext.sequence_no,
+          contentId: inserted.contentId,
+          folderId: inserted.folderId,
+          matchedPath: classification.matchedPath,
+          cleanTitle: classification.cleanTitle,
+          archiveMessageId: inserted.archiveMessageId,
+        };
+      } else {
+        await run(
+          db,
+          `UPDATE ingestion_jobs
+           SET status = 'pending_approval',
+               status_reason = ?,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`,
+          [classification.reason, jobId],
+        );
+
+        const propInsert = await run(
+          db,
+          `INSERT INTO structure_proposals (
+            college_id, job_id, batch_id, closest_parent_id, proposed_path_json,
+            proposed_path_display, extracted_info_json, reason, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+          [
+            collegeId,
+            jobId,
+            batchContext.batch_id,
+            Number(classification.closestParentId || 0),
+            JSON.stringify(classification.proposedSegments || []),
+            classification.proposedPathDisplay || 'مسار مقترح جديد',
+            JSON.stringify(classification.extractedMetadata || {}),
+            classification.reason,
+          ],
+        );
+        const proposalId = Number(propInsert?.lastInsertRowid ?? propInsert?.meta?.last_row_id ?? 0);
+
+        await sendOwnerApprovalNotification(db, bot, env, {
+          job: {
+            id: jobId,
+            batchId: batchContext.batch_id,
+            originalFilename: descriptor.originalFilename,
+            detectedType: descriptor.detectedType,
+            caption: descriptor.caption,
+          },
+          proposal: {
+            id: proposalId,
+            proposedPathDisplay: classification.proposedPathDisplay,
+            reason: classification.reason,
+          },
+          classification,
+        });
+
+        results[index] = {
+          ok: true,
+          status: 'pending_approval',
+          jobId,
+          proposalId,
+          batchId: batchContext.batch_id,
+          sequenceNo: batchContext.sequence_no,
+          cleanTitle: classification.cleanTitle,
+          proposedPath: classification.proposedPathDisplay,
+          reason: classification.reason,
+        };
+      }
+    } catch (err) {
+      const errMsg = String(err?.message || err).slice(0, 400);
+      await run(
+        db,
+        `UPDATE ingestion_jobs SET status = 'failed', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        [errMsg, jobId],
+      ).catch(() => {});
+      results[index] = { ok: false, status: 'failed', jobId, error: errMsg };
+    }
+  }
+
   return results;
 }
 

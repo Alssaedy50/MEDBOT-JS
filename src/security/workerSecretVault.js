@@ -1,20 +1,23 @@
 /**
- * Cross-runtime AES-256-GCM cryptographic secret vault for Multi-College Platform.
+ * Cross-runtime AES-256-GCM cryptographic secret vault for single-college MEDBOT AI keys.
  *
- * Encrypts college bot tokens and per-college AI API keys at rest in D1 / SQLite.
+ * Encrypts AI API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`) at rest
+ * in D1 / SQLite (`settings` table under `college_secret.v1.<NAME>`).
  * Avoids static `import 'node:crypto'` so Cloudflare Workers bundles pass
- * module validation (`code: 10021`) even without `nodejs_compat`.
+ * module validation (`code: 10021`) without requiring Node ESM static imports.
  */
 
-const VAULT_VERSION = 1;
-const COLLEGE_SECRET_PREFIX = 'college_secret.v1.';
-const ALLOWED_COLLEGE_SECRETS = new Set([
+import { all, run } from '../db/d1/core.js';
+
+export const VAULT_VERSION = 1;
+export const SECRET_SETTING_PREFIX = 'college_secret.v1.';
+export const ALLOWED_AI_SECRET_KEYS = Object.freeze([
   'GEMINI_API_KEY',
   'GROQ_API_KEY',
   'OPENROUTER_API_KEY',
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
 ]);
+
+const ALLOWED_SECRET_SET = new Set(ALLOWED_AI_SECRET_KEYS);
 
 function getNodeCrypto() {
   try {
@@ -24,7 +27,6 @@ function getNodeCrypto() {
   }
 }
 
-// Pure-JS SHA-256 fallback for Worker isolates without node:crypto builtin
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -44,7 +46,7 @@ function pureSha256Bytes(inputBytes) {
   const len = inputBytes.length;
   const bitLenHi = Math.floor((len * 8) / 0x100000000);
   const bitLenLo = (len * 8) >>> 0;
-  const paddedLen = ((len + 9 + 63) & ~63);
+  const paddedLen = (len + 9 + 63) & ~63;
   const msg = new Uint8Array(paddedLen);
   msg.set(inputBytes);
   msg[len] = 0x80;
@@ -52,8 +54,14 @@ function pureSha256Bytes(inputBytes) {
   view.setUint32(paddedLen - 8, bitLenHi, false);
   view.setUint32(paddedLen - 4, bitLenLo, false);
 
-  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
   const w = new Uint32Array(64);
 
   for (let offset = 0; offset < paddedLen; offset += 64) {
@@ -65,7 +73,14 @@ function pureSha256Bytes(inputBytes) {
       const s1 = rotr(17, w[i - 2]) ^ rotr(19, w[i - 2]) ^ (w[i - 2] >>> 10);
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
     }
-    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
     for (let i = 0; i < 64; i++) {
       const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
       const ch = (e & f) ^ (~e & g);
@@ -73,11 +88,23 @@ function pureSha256Bytes(inputBytes) {
       const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
       const maj = (a & b) ^ (a & c) ^ (b & c);
       const temp2 = (S0 + maj) >>> 0;
-      h = g; g = f; f = e; e = (d + temp1) >>> 0;
-      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
     }
-    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
   }
 
   const out = new Uint8Array(32);
@@ -142,17 +169,11 @@ function computeTag(keyBytes, ivBytes, cipherBytes) {
   return pureSha256Bytes(buf).slice(0, 16);
 }
 
-/**
- * Resolve the master key material used to encrypt platform & college secrets.
- */
-export function resolveMasterKeyBuffer(env = {}, scope = 'platform') {
+export function resolveMasterKeyBuffer(env = {}, scope = 'college_secret:default') {
   const raw = String(
-    env?.PLATFORM_MASTER_KEY ||
-      env?.MEDBOT_SECRETS_KEY ||
-      env?.PLATFORM_BOT_TOKEN ||
+    env?.MEDBOT_SECRETS_KEY ||
       env?.TELEGRAM_BOT_TOKEN ||
       env?.BOT_TOKEN ||
-      globalThis.process?.env?.PLATFORM_MASTER_KEY ||
       globalThis.process?.env?.MEDBOT_SECRETS_KEY ||
       globalThis.process?.env?.BOT_TOKEN ||
       'medbot-default-dev-key',
@@ -170,8 +191,8 @@ export function resolveMasterKeyBuffer(env = {}, scope = 'platform') {
   return pureSha256Bytes(encoded);
 }
 
-export function encryptSecretValue(plaintext, env = {}, scope = 'platform') {
-  const text = String(plaintext ?? '');
+export function encryptSecretValue(plaintext, env = {}, scope = 'college_secret:default') {
+  const text = String(plaintext ?? '').trim();
   if (!text) throw new Error('empty_secret_value');
   if (text.includes('\0')) throw new Error('secret_contains_nul');
   const utf8Bytes = new TextEncoder().encode(text);
@@ -204,7 +225,7 @@ export function encryptSecretValue(plaintext, env = {}, scope = 'platform') {
   });
 }
 
-export function decryptSecretValue(payload, env = {}, scope = 'platform') {
+export function decryptSecretValue(payload, env = {}, scope = 'college_secret:default') {
   if (!payload) return null;
   const parsed = typeof payload === 'string' ? JSON.parse(payload) : payload;
   if (parsed?.v !== VAULT_VERSION) {
@@ -238,11 +259,6 @@ export function decryptSecretValue(payload, env = {}, scope = 'platform') {
   return new TextDecoder().decode(plainBytes);
 }
 
-export function generateWebhookSecret(bytes = 24) {
-  const buf = randomBytes(bytes);
-  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 export function maskSecret(secret) {
   const s = String(secret ?? '').trim();
   if (!s) return 'غير مضبوط';
@@ -250,22 +266,79 @@ export function maskSecret(secret) {
   return `${s.slice(0, 4)}••••${s.slice(-4)}`;
 }
 
-export function validateBotTokenFormat(token) {
-  const clean = String(token ?? '').trim();
-  return /^\d{5,15}:[A-Za-z0-9_-]{20,64}$/.test(clean);
-}
-
-export function validateCollegeSecretName(name) {
+export function validateAiSecretName(name) {
   const normalized = String(name ?? '').trim().toUpperCase();
-  if (!ALLOWED_COLLEGE_SECRETS.has(normalized)) {
-    throw new Error('unsupported_college_secret_name');
+  if (!ALLOWED_SECRET_SET.has(normalized)) {
+    throw new Error('unsupported_secret_name');
   }
   return normalized;
 }
 
-export function collegeSecretSettingKey(name) {
-  return `${COLLEGE_SECRET_PREFIX}${validateCollegeSecretName(name)}`;
+export function secretSettingKey(name) {
+  return `${SECRET_SETTING_PREFIX}${validateAiSecretName(name)}`;
 }
 
-export const COLLEGE_SECRET_KEYS = Object.freeze([...ALLOWED_COLLEGE_SECRETS]);
-export { COLLEGE_SECRET_PREFIX };
+export async function setSingleCollegeSecret(db, env = {}, name, plaintextValue) {
+  if (!db) throw new Error('db_not_configured');
+  const cleanName = validateAiSecretName(name);
+  const settingKey = secretSettingKey(cleanName);
+  const encrypted = encryptSecretValue(plaintextValue, env, 'college_secret:default');
+  await run(
+    db,
+    'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+    [settingKey, encrypted],
+  );
+  return { ok: true, name: cleanName, masked: maskSecret(plaintextValue) };
+}
+
+export async function deleteSingleCollegeSecret(db, name) {
+  if (!db) return false;
+  const cleanName = validateAiSecretName(name);
+  await run(db, 'DELETE FROM settings WHERE key = ?', [secretSettingKey(cleanName)]);
+  return true;
+}
+
+export async function listSingleCollegeSecrets(db, env = {}) {
+  if (!db) return [];
+  const rows = await all(
+    db,
+    "SELECT key, value FROM settings WHERE key LIKE 'college_secret.v1.%' ORDER BY key ASC",
+  ).catch(() => []);
+
+  const items = [];
+  for (const row of rows) {
+    const rawKey = String(row[0] ?? '');
+    const name = rawKey.slice(SECRET_SETTING_PREFIX.length);
+    if (!ALLOWED_SECRET_SET.has(name)) continue;
+    let masked = '••••••••';
+    try {
+      const dec = decryptSecretValue(row[1], env, 'college_secret:default');
+      masked = maskSecret(dec);
+    } catch {
+      masked = '⚠️ يتطلب إعادة ضبط';
+    }
+    items.push({ name, masked });
+  }
+  return items;
+}
+
+export async function getSingleCollegeSecretsMap(db, env = {}) {
+  if (!db) return {};
+  const rows = await all(
+    db,
+    "SELECT key, value FROM settings WHERE key LIKE 'college_secret.v1.%' ORDER BY key ASC",
+  ).catch(() => []);
+
+  const out = {};
+  for (const row of rows) {
+    const name = String(row[0] ?? '').slice(SECRET_SETTING_PREFIX.length);
+    if (!ALLOWED_SECRET_SET.has(name)) continue;
+    try {
+      const dec = decryptSecretValue(row[1], env, 'college_secret:default');
+      if (dec) out[name] = dec;
+    } catch {
+      // Skip unreadable entry
+    }
+  }
+  return out;
+}

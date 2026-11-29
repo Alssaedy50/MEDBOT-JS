@@ -17,7 +17,7 @@ const MENU = [
   ['language', 'menu_language', 'language'],
 ];
 
-const FULL_WIDTH_CALLBACKS = new Set(['resources', 'admin', 'pf_hub', 'cs_menu']);
+const FULL_WIDTH_CALLBACKS = new Set(['resources', 'admin']);
 
 function packMenuButtons(buttons) {
   const rows = [];

@@ -1,38 +1,13 @@
 /* global Request, Headers */
 /**
- * Container healthcheck HTTP server & Multi-College Bot Management Platform Control Plane.
- *
- * Can run on ANY hosting platform (Google Cloud Run / AI Studio, Render,
- * Hugging Face Spaces, Railway, VPS) even in regions where `*.workers.dev` is
- * blocked by local ISPs:
- *   - When `CLOUDFLARE_API_TOKEN` is configured (via environment variables or the
- *     Web Portal), `src/server.js` bridges directly to the remote Cloudflare D1
- *     database over HTTPS (`api.cloudflare.com`) and binds Telegram webhooks to
- *     the Cloudflare Worker URL (`https://medbot-js.<subdomain>.workers.dev`).
- *   - Otherwise, it uses a persistent local SQLite database (`node:sqlite`).
+ * Container healthcheck & HTTP webhook server for single-college MEDBOT.
  */
 
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import worker from './worker.js';
-import { runBot } from './telegram/bot.js';
 import { getD1SchemaSql } from './db/d1/migrations.js';
-import { normalizeChannelValue, validateChannelValue } from './archive.js';
-import { dualUploadMediaMessage } from './storage/googleDrive.js';
-import {
-  createCloudflareRemoteD1,
-  createPureJsMemoryD1,
-  discoverCloudflareD1Bridge,
-  ensureDefaultCollegeRegistered,
-  ensurePlatformSchema,
-  handlePlatformWebApi,
-  renderPlatformWebPortalHtml,
-  setCollegeBotToken,
-  updateCollegeManager,
-} from './platform/index.js';
-
-export { createCloudflareRemoteD1 };
 
 export const DEFAULT_PORT = 3000;
 export const HEALTH_TEXT = 'MEDBOT is active and running';
@@ -54,19 +29,12 @@ export function healthPayload() {
   return { status: 'ok', uptime_seconds: Math.floor(process.uptime()) };
 }
 
-let sharedControlD1 = null;
-let sharedInitPromise = null;
-let activeRuntimeBotInfo = null;
-let activeCloudflareBridgeInfo = null;
+let sharedD1 = null;
 
-/**
- * Create a local SQLite-backed D1 adapter (uses persistent file when `MEDBOT_CONTROL_DB_PATH` is set,
- * `:memory:` during ephemeral test runs, or `createPureJsMemoryD1()` on runtimes without `node:sqlite`).
- */
 function createNodeSqliteD1() {
   const sqliteMod = process.getBuiltinModule?.('node:sqlite');
   if (!sqliteMod?.DatabaseSync) {
-    return createPureJsMemoryD1();
+    throw new Error('node:sqlite DatabaseSync unavailable');
   }
   const dbPath = String(process.env.MEDBOT_CONTROL_DB_PATH || '').trim() || ':memory:';
   if (dbPath !== ':memory:') {
@@ -127,45 +95,11 @@ function createNodeSqliteD1() {
   };
 }
 
-async function connectAndCacheCloudflareBridge(opts) {
-  const { db, info } = await discoverCloudflareD1Bridge(opts);
-  await ensurePlatformSchema(db);
-  await ensureDefaultCollegeRegistered(db, process.env);
-  sharedControlD1 = db;
-  sharedInitPromise = Promise.resolve();
-  if (info.workerUrl) {
-    process.env.CLOUDFLARE_WORKER_URL = info.workerUrl;
+function getLocalD1() {
+  if (!sharedD1) {
+    sharedD1 = createNodeSqliteD1();
   }
-  activeCloudflareBridgeInfo = info;
-  return activeCloudflareBridgeInfo;
-}
-
-async function getControlD1() {
-  if (!sharedControlD1) {
-    const envToken = String(process.env.CLOUDFLARE_API_TOKEN || '').trim();
-    if (envToken) {
-      try {
-        await connectAndCacheCloudflareBridge({
-          apiToken: envToken,
-          accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
-          databaseId: process.env.CF_D1_DATABASE_ID,
-          workerUrl: process.env.CLOUDFLARE_WORKER_URL,
-        });
-        return sharedControlD1;
-      } catch (err) {
-        console.warn('[MEDBOT] Falling back to local SQLite Control Plane:', err?.message || err);
-      }
-    }
-    sharedControlD1 = createNodeSqliteD1();
-  }
-  if (!sharedInitPromise) {
-    sharedInitPromise = (async () => {
-      await ensurePlatformSchema(sharedControlD1);
-      await ensureDefaultCollegeRegistered(sharedControlD1, process.env);
-    })();
-  }
-  await sharedInitPromise;
-  return sharedControlD1;
+  return sharedD1;
 }
 
 function sendJson(response, statusCode, payload) {
@@ -174,112 +108,6 @@ function sendJson(response, statusCode, payload) {
     'Cache-Control': 'no-store',
   });
   response.end(JSON.stringify(payload));
-}
-
-async function connectRuntimeBotHandler(body, platformDb, webhookBaseUrl) {
-  if (body.cloudflareApiToken) {
-    const bridge = await connectAndCacheCloudflareBridge({
-      apiToken: body.cloudflareApiToken,
-      accountId: body.cloudflareAccountId,
-      databaseId: body.cloudflareDatabaseId,
-      workerUrl: body.cloudflareWorkerUrl,
-    });
-    return {
-      ok: true,
-      cloudflareBridge: bridge,
-    };
-  }
-
-  const botToken = String(body.botToken || '').trim();
-  const adminId = String(body.adminId || '').trim();
-  const archiveChannel = String(body.archiveChannel || '').trim();
-  if (!botToken || !/^\d{6,14}:[A-Za-z0-9_-]{30,64}$/.test(botToken)) {
-    return {
-      ok: false,
-      error: 'صيغة توكن البوت غير صالحة. يجب أن تكون على الشكل 123456789:AAH...',
-    };
-  }
-
-  const meRes = await fetch(`https://api.telegram.org/bot${botToken}/getMe`);
-  const meJson = await meRes.json().catch(() => null);
-  if (!meRes.ok || !meJson?.ok) {
-    return {
-      ok: false,
-      error: meJson?.description || 'رفض تيليجرام هذا التوكن (Unauthorized).',
-    };
-  }
-
-  process.env.BOT_TOKEN = botToken;
-  process.env.TELEGRAM_BOT_TOKEN = botToken;
-  if (adminId && /^\d+$/.test(adminId)) {
-    process.env.ADMIN_ID = adminId;
-    process.env.PLATFORM_OWNER_ID = adminId;
-    await updateCollegeManager(platformDb, process.env, 'default', Number(adminId), null, 1).catch(
-      () => {},
-    );
-  }
-  if (archiveChannel) {
-    const normalized = normalizeChannelValue(archiveChannel);
-    if (validateChannelValue(normalized).valid) {
-      process.env.MEDBOT_ARCHIVE_CHANNEL = normalized;
-    }
-  }
-
-  await setCollegeBotToken(platformDb, process.env, 'default', botToken, 1, {
-    webhookBaseUrl,
-  }).catch(() => {});
-
-  // Register college bot commands (without /platform, keeping /setup inside the bot)
-  await fetch(`https://api.telegram.org/bot${botToken}/setMyCommands`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      commands: [
-        { command: 'start', description: '🏠 القائمة الرئيسية للمنصة' },
-        { command: 'setup', description: '⚙️ إعدادات البوت والقناة ومفاتيح الذكاء الاصطناعي' },
-        { command: 'admin', description: '🛠 لوحة إدارة الكلية والمحتوى' },
-        { command: 'search', description: '🔎 البحث الذكي في المقررات والمراجع' },
-        { command: 'ask', description: '🤖 المساعد الطبي الذكي' },
-        { command: 'contribute', description: '📤 إرسال مساهمة طلابية' },
-      ],
-    }),
-  }).catch(() => null);
-
-  const whRes = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`)
-    .then((r) => r.json())
-    .catch(() => null);
-  const existingWebhookUrl = whRes?.result?.url || '';
-
-  if (body.startPolling || !existingWebhookUrl) {
-    await fetch(`https://api.telegram.org/bot${botToken}/deleteWebhook`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ drop_pending_updates: false }),
-    }).catch(() => null);
-
-    if (!activeRuntimeBotInfo || activeRuntimeBotInfo.username !== meJson.result.username) {
-      activeRuntimeBotInfo = {
-        id: meJson.result.id,
-        username: meJson.result.username,
-        firstName: meJson.result.first_name,
-        mode: 'polling',
-      };
-      runBot({ token: botToken }).catch((err) => {
-        console.error('[MEDBOT] Runtime bot polling stopped:', err?.message || err);
-        activeRuntimeBotInfo = null;
-      });
-    }
-  } else {
-    activeRuntimeBotInfo = {
-      id: meJson.result.id,
-      username: meJson.result.username,
-      firstName: meJson.result.first_name,
-      mode: 'webhook',
-      webhookUrl: existingWebhookUrl,
-    };
-  }
-
-  return { ok: true, bot: activeRuntimeBotInfo, cloudflareBridge: activeCloudflareBridgeInfo };
 }
 
 async function toWebRequest(request) {
@@ -320,7 +148,7 @@ async function sendWebResponse(response, webRes) {
 }
 
 /**
- * Start the healthcheck and Multi-College Platform Control Plane server.
+ * Start the single-college healthcheck and optional webhook gateway HTTP server.
  */
 export function startHealthServer({
   port = resolvePort(),
@@ -340,29 +168,9 @@ export function startHealthServer({
       return;
     }
 
-    if (pathname.startsWith('/api/platform/')) {
+    if (pathname === '/telegram/webhook' || pathname === '/telegram/status') {
       (async () => {
-        const db = await getControlD1();
-        const webReq = await toWebRequest(request);
-        const env = { ...process.env, DB: db };
-        const webRes = await handlePlatformWebApi(webReq, env, {
-          onConnectRuntimeBot: connectRuntimeBotHandler,
-        });
-        await sendWebResponse(response, webRes);
-      })().catch((err) => {
-        sendJson(response, 500, { ok: false, error: err?.message || 'Internal server error' });
-      });
-      return;
-    }
-
-    if (
-      pathname === '/telegram/webhook' ||
-      pathname.startsWith('/telegram/webhook/') ||
-      pathname === '/platform/webhook' ||
-      pathname === '/platform/status'
-    ) {
-      (async () => {
-        const db = await getControlD1();
+        const db = getLocalD1();
         const webReq = await toWebRequest(request);
         const env = { ...process.env, DB: db };
         const webRes = await worker.fetch(webReq, env);
@@ -370,16 +178,6 @@ export function startHealthServer({
       })().catch((err) => {
         sendJson(response, 500, { ok: false, error: err?.message || 'Worker gateway error' });
       });
-      return;
-    }
-
-    const accept = String(request.headers?.accept ?? '');
-    if (pathname === '/dashboard' || (pathname === '/' && accept.includes('text/html'))) {
-      response.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-      });
-      response.end(renderPlatformWebPortalHtml());
       return;
     }
 
@@ -399,5 +197,3 @@ export function startHealthServer({
 
   return server;
 }
-
-export { dualUploadMediaMessage };

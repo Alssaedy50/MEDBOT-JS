@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execSync, spawnSync } from 'node:child_process';
-import { PLATFORM_CONTROL_SCHEMA_SQL } from '../src/platform/schema.js';
 import { CONTENT_MANAGER_SCHEMA_STATEMENTS } from '../src/contentManager/schema.js';
 
 const root = process.cwd();
@@ -214,12 +213,12 @@ async function main() {
   // 3. Write clean wrangler.jsonc with real D1 UUID (Cloudflare free-tier compatible, no R2 dependency)
   fs.writeFileSync(wranglerPath, buildWranglerConfig(d1Id), 'utf8');
 
-  // 4. Generate and apply D1 schema + Multi-College Platform + AI Content Manager schema
+  // 4. Generate and apply D1 schema + AI Content Manager schema
   console.log('> Generating and applying D1 schema v18 + AI Content Manager schema...');
   execSync('node scripts/d1-apply-schema.mjs --output ./artifacts/d1-schema.sql --force', { stdio: 'inherit', cwd: root });
   if (fs.existsSync(schemaFile)) {
     const cmSql = CONTENT_MANAGER_SCHEMA_STATEMENTS.map((s) => `${s.trim().replace(/;$/, '')};`).join('\n\n');
-    const rawSql = `${fs.readFileSync(schemaFile, 'utf8')}\n\n${PLATFORM_CONTROL_SCHEMA_SQL}\n\n${cmSql}`;
+    const rawSql = `${fs.readFileSync(schemaFile, 'utf8')}\n\n${cmSql}`;
     const remoteSql = rawSql
       .split('\n')
       .filter((line) => !/^\s*PRAGMA\b/i.test(line) && !/^\s*--/.test(line) && line.trim())
@@ -275,12 +274,6 @@ async function main() {
   putWorkerSecret('BOT_TOKEN', botToken, cfEnv);
   putWorkerSecret('TELEGRAM_BOT_TOKEN', botToken, cfEnv);
   putWorkerSecret('ADMIN_ID', process.env.ADMIN_ID, cfEnv);
-  putWorkerSecret('PLATFORM_OWNER_ID', process.env.PLATFORM_OWNER_ID || process.env.ADMIN_ID, cfEnv);
-  putWorkerSecret('PLATFORM_BOT_TOKEN', process.env.PLATFORM_BOT_TOKEN, cfEnv);
-  putWorkerSecret('PLATFORM_CHANNEL_ID', process.env.PLATFORM_CHANNEL_ID, cfEnv);
-  putWorkerSecret('PLATFORM_CHANNEL_URL', process.env.PLATFORM_CHANNEL_URL, cfEnv);
-  putWorkerSecret('PLATFORM_CHANNEL_TITLE', process.env.PLATFORM_CHANNEL_TITLE, cfEnv);
-  putWorkerSecret('PLATFORM_MASTER_KEY', process.env.PLATFORM_MASTER_KEY, cfEnv);
   putWorkerSecret('TELEGRAM_WEBHOOK_SECRET', webhookSecret, cfEnv);
   putWorkerSecret('MEDBOT_ARCHIVE_CHANNEL', process.env.MEDBOT_ARCHIVE_CHANNEL || process.env.ARCHIVE_CHANNEL_ID, cfEnv);
   putWorkerSecret('GEMINI_API_KEY', process.env.GEMINI_API_KEY, cfEnv);
@@ -319,25 +312,6 @@ async function main() {
     ghaNotice('Cloudflare Deploy Success', `Worker deployed and Telegram Webhook bound to ${webhookUrl}`);
   } else {
     ghaNotice('Cloudflare Worker Deployed', `Worker URL: ${workerBaseUrl || 'unknown'} (set BOT_TOKEN to register webhook)`);
-  }
-
-  // If a separate dedicated PLATFORM_BOT_TOKEN is configured, bind its webhook to /platform/webhook
-  const platformBotToken = String(process.env.PLATFORM_BOT_TOKEN || '').trim();
-  if (platformBotToken && platformBotToken !== botToken && workerBaseUrl) {
-    const platformWebhookUrl = `${workerBaseUrl.replace(/\/telegram\/webhook$/, '')}/platform/webhook`;
-    const platformWebhookSecret = String(process.env.PLATFORM_WEBHOOK_SECRET || webhookSecret).trim();
-    console.log(`> Registering Dedicated Platform Owner Bot Webhook -> ${platformWebhookUrl}`);
-    execSync('node scripts/cloudflare-webhook.mjs set', {
-      stdio: 'inherit',
-      cwd: root,
-      env: cleanEnv({
-        BOT_TOKEN: platformBotToken,
-        TELEGRAM_BOT_TOKEN: platformBotToken,
-        WEBHOOK_URL: platformWebhookUrl,
-        TELEGRAM_WEBHOOK_SECRET: platformWebhookSecret,
-        WEBHOOK_SECRET: platformWebhookSecret,
-      }),
-    });
   }
 }
 

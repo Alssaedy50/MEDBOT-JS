@@ -3,7 +3,7 @@ import { aiRegistryEnsure, aiRegistryGetHealthy, aiRegistryMarkSuccess, aiRegist
 import { searchRelevantPubmed, stripSourceIdentifiers } from '../medicalSources.js';
 import { request, classifyError, discoverGeminiModels, discoverGroqModels, discoverOpenrouterModels, isModelSuitableForMedbot } from '../ai/providers.js';
 import { AI_DAILY_LIMIT } from '../constants.js';
-import { getCollegeSecretsMap } from '../platform/registry.js';
+import { getSingleCollegeSecretsMap } from '../security/workerSecretVault.js';
 
 const SYSTEM_AR='أنت MEDBOT، مساعد أكاديمي طبي. أجب تعليمياً وبوضوح. لا تشخّص ولا تصف علاجاً لحالة شخصية. لا تخترع مصادر أو أرقام PMID. استخدم المصادر التي يزوّدك بها النظام فقط.';
 const SYSTEM_EN='You are MEDBOT, an academic medical assistant. Answer clearly for education. Do not diagnose or prescribe for personal clinical cases. Never invent sources or PMIDs. Use only sources supplied by the system.';
@@ -11,8 +11,10 @@ const key=x=>x.provider+'|'+x.model+'|'+x.endpoint;
 async function candidates(db,env){
  const persisted=await aiRegistryGetHealthy(db);
  const out=persisted.map(r=>({id:r[0],provider:r[1],model:r[2],endpoint:r[3],availability:r[4],latency_ms:r[6],success_rate:r[7]})).filter(isModelSuitableForMedbot);
- const ds=await Promise.allSettled([discoverGeminiModels(fetch,env),discoverGroqModels(fetch,env),discoverOpenrouterModels(fetch,env)]);
- for(const d of ds)if(d.status==='fulfilled')for(const item of d.value)if(isModelSuitableForMedbot(item))out.push(item);
+ if(!out.length){
+  const ds=await Promise.allSettled([discoverGeminiModels(fetch,env),discoverGroqModels(fetch,env),discoverOpenrouterModels(fetch,env)]);
+  for(const d of ds)if(d.status==='fulfilled')for(const item of d.value)if(isModelSuitableForMedbot(item))out.push(item);
+ }
  const map=new Map();for(const item of out)map.set(key(item),item);
  const list=[...map.values()].slice(0,12);
  for(const item of list)if(!item.id)item.id=await aiRegistryEnsure(db,item.provider,item.model,item.endpoint,'DISCOVERED',null,'text_generation');
@@ -28,7 +30,7 @@ export async function answerWorkerAi(db,user,question,env={}){
  if(!prompt)return {text:lang==='en'?'Please write a clear question.':'يرجى كتابة سؤال واضح.'};
  const [allowed,remaining]=await checkAndIncrementQuota(db,uid,AI_DAILY_LIMIT);
  if(!allowed)return {text:lang==='en'?'Daily AI allowance reached.':'لقد استنفدت الحد اليومي للمساعد الذكي.',remaining:0};
- const collegeSecrets=await getCollegeSecretsMap(db,env,env?.COLLEGE_ID||'default').catch(()=>({}));
+ const collegeSecrets=await getSingleCollegeSecretsMap(db,env).catch(()=>({}));
  const effectiveEnv={...env,...collegeSecrets};
  let sources=[];try{sources=await searchRelevantPubmed(prompt,3);}catch{sources=[];}
  const pool=await candidates(db,effectiveEnv);

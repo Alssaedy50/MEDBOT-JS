@@ -1,20 +1,14 @@
 /**
- * Interactive Multi-Destination Upload Wizard & Dual-Upload Session Manager:
+ * Interactive Upload Wizard & Session Manager (Bot DB + Archive Channel):
  *   1. Destination Selection First (`تحديد وجهات الرفع أولاً`):
- *      - `☁️ Google Drive` (`drive`)
  *      - `🗄 قناة الأرشيف` (`channel`)
  *      - `🤖 البوت` (`bot`)
  *      - `🌟 الكل` (`all`)
  *   2. Full Core Bot Upload Sequence when `الكل` or `البوت` is chosen:
  *      - Step A: Upload Details starting from the Name (`الاسم`) — confirm or edit name.
  *      - Step B: Academic Hierarchy Navigation (`المستوى ⬅️ البلوك ⬅️ المادة ⬅️ القسم`) + Smart Matcher.
- *      - Step C: When creating a new section or subject (`إنشاء قسم أو مادة جديدة`):
- *        1. Enter subject/section name.
- *        2. Choose Practical vs Theoretical (`🔬 عملي` / `📖 نظري` / `📁 عام`).
- *        3. Choose Data Type matching core Bot `src/constants.js` (`📚 كتب`, `🎥 فيديو`, `🎧 صوتيات`, `📑 ملخصات`, `📝 MCQ`, `📁 عام`).
- *        4. Confirm & Send (`🚀 إرسال وتنفيذ الرفع الآن`).
- *   3. Real-time visual progress bar (`▓▓▓▓░░░░░░ 42%`) with non-disruptive keyboard state preservation.
- *   4. Unified Cross-System Cancel & Delete (`du_cancel:<sessionId>`) across Bot DB, Archive Channel, and Google Drive.
+ *      - Step C: Create/Rename/Delete folders or choose data type before confirming.
+ *   3. Unified Cancel & Delete (`du_cancel:<sessionId>`) across Bot DB and Archive Channel.
  */
 
 import { all, get, run } from '../db/d1/core.js';
@@ -33,12 +27,69 @@ import {
   buildStructuredArchiveCaption,
   getFolderHierarchyChain,
 } from '../telegram/workerAdmin.js';
-import {
-  inferMediaFilenameAndMime,
-  markChannelPostPublished,
-  recordDualUploadEvent,
-  unmarkChannelPostPublished,
-} from './googleDrive.js';
+
+const publishedChannelPosts = new Map();
+function markChannelPostPublished(key, messageId = null) {
+  if (!key) return;
+  publishedChannelPosts.set(String(key), messageId ?? true);
+}
+function unmarkChannelPostPublished(key) {
+  if (!key) return;
+  publishedChannelPosts.delete(String(key));
+}
+function inferMediaFilenameAndMime(message, fallbackTitle = 'medbot-file') {
+  if (message?.document) {
+    const doc = message.document;
+    return {
+      fileId: doc.file_id,
+      fileType: 'document',
+      filename: doc.file_name || `${fallbackTitle}.bin`,
+      mimeType: doc.mime_type || 'application/octet-stream',
+      fileSize: doc.file_size ?? null,
+    };
+  }
+  if (Array.isArray(message?.photo) && message.photo.length > 0) {
+    const largest = message.photo[message.photo.length - 1];
+    return {
+      fileId: largest.file_id,
+      fileType: 'photo',
+      filename: `${fallbackTitle}.jpg`,
+      mimeType: 'image/jpeg',
+      fileSize: largest.file_size ?? null,
+    };
+  }
+  if (message?.video) {
+    const vid = message.video;
+    return {
+      fileId: vid.file_id,
+      fileType: 'video',
+      filename: vid.file_name || `${fallbackTitle}.mp4`,
+      mimeType: vid.mime_type || 'video/mp4',
+      fileSize: vid.file_size ?? null,
+    };
+  }
+  if (message?.audio) {
+    const aud = message.audio;
+    return {
+      fileId: aud.file_id,
+      fileType: 'audio',
+      filename: aud.file_name || aud.title || `${fallbackTitle}.mp3`,
+      mimeType: aud.mime_type || 'audio/mpeg',
+      fileSize: aud.file_size ?? null,
+    };
+  }
+  if (message?.voice) {
+    const vc = message.voice;
+    return {
+      fileId: vc.file_id,
+      fileType: 'audio',
+      filename: `${fallbackTitle}.ogg`,
+      mimeType: vc.mime_type || 'audio/ogg',
+      fileSize: vc.file_size ?? null,
+    };
+  }
+  return null;
+}
 
 const memorySessions = new Map();
 const memoryTextWaiters = new Map();
@@ -982,7 +1033,6 @@ export async function startInteractiveUploadWizard({
     destChoice: null,
     destBot: false,
     destChannel: false,
-    destDrive: false,
     title: defaultTitle,
     captionRaw: rawText,
     filename: media.filename,
@@ -1020,11 +1070,6 @@ export async function startInteractiveUploadWizard({
     channelSkippedDuplicate: false,
     channelError: null,
     executed: false,
-    driveStatus: 'disabled',
-    driveFileId: null,
-    driveWebViewLink: null,
-    driveSessionUri: null,
-    driveError: null,
     progressPct: 0,
     uploadedBytes: 0,
     contentId: null,
@@ -1218,17 +1263,6 @@ export async function executeWizardUpload(db, session, userId, bot, env) {
 
   await saveUploadSession(db, session);
 
-  recordDualUploadEvent({
-    title: session.title,
-    filename: session.filename,
-    fileType: session.fileType,
-    channelOk: session.channelOk,
-    channelTarget: session.channelId || null,
-    driveOk: false,
-    driveFileId: null,
-    driveLink: null,
-  });
-
   return session;
 }
 
@@ -1394,48 +1428,6 @@ export async function cancelAndDeleteUploadSession(db, session, bot, _env) {
 }
 
 /**
- * Re-enqueue a stalled large-file MTProto job when the user clicks `🔄 تحديث التقدم` and it's still at 0%.
- */
-async function ensureLargeJobQueuedInD1(db, session) {
-  if (!db || typeof db.prepare !== 'function' || !session?.jobPayload) return;
-  try {
-    const row = await get(
-      db,
-      "SELECT value FROM settings WHERE key = 'pending_large_drive_jobs' LIMIT 1",
-    ).catch(() => null);
-    let jobs = [];
-    const raw = row?.[0] ?? row?.value ?? null;
-    if (raw) {
-      try {
-        const parsed = JSON.parse(String(raw));
-        if (Array.isArray(parsed)) jobs = parsed;
-      } catch {
-        jobs = [];
-      }
-    }
-    const existingIdx = jobs.findIndex((j) => j && j.sessionId === session.id);
-    const updatedJob = {
-      ...session.jobPayload,
-      statusChatId: session.userChatId || session.jobPayload.statusChatId,
-      statusMessageId: session.statusMessageId || session.jobPayload.statusMessageId,
-      dispatchedAt: 0,
-    };
-    if (existingIdx >= 0) {
-      jobs[existingIdx] = updatedJob;
-    } else {
-      jobs.push(updatedJob);
-    }
-    await run(
-      db,
-      "INSERT INTO settings(key,value) VALUES('pending_large_drive_jobs',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      [JSON.stringify(jobs)],
-    ).catch(() => {});
-  } catch {
-    // Ignore
-  }
-}
-
-/**
  * Handle all interactive callbacks (`du_*`).
  */
 export async function handleDualUploadCallback(ctx, data, bot, env) {
@@ -1494,7 +1486,6 @@ export async function handleDualUploadCallback(ctx, data, bot, env) {
     session.destChoice = choice;
     session.destBot = choice === 'all' || choice === 'bot';
     session.destChannel = choice === 'all' || choice === 'channel';
-    session.destDrive = false;
 
     if (session.destBot) {
       // Enter full Core Bot sequence starting from the Name (`edit_name`)
@@ -1794,9 +1785,6 @@ export async function handleDualUploadCallback(ctx, data, bot, env) {
 
   // Live Progress Refresh (`du_refresh`)
   if (action === 'du_refresh') {
-    if (session.driveStatus === 'uploading' && Number(session.uploadedBytes || 0) === 0) {
-      await ensureLargeJobQueuedInD1(ctx.db, session);
-    }
     const view = await renderDualUploadSessionMessage(ctx.db, session);
     await ctx.answer();
     return ctx.editMessageText(view.text, {
@@ -1971,90 +1959,4 @@ export async function handleDualUploadNewFolderText(ctx, text, bot, _env) {
     await saveUploadSession(ctx.db, session);
   }
   return { ok: true, text: view.text, reply_markup: view.reply_markup, ...view, sent, edited };
-}
-
-/**
- * Apply a live progress or completion update from the MTProto streamer to D1 and update
- * the user's Telegram message while keeping their active classification buttons intact!
- */
-export async function applySessionProgressUpdate(db, bot, env, payload = {}) {
-  const sessionId = String(payload.sessionId || '').trim();
-  if (!sessionId) return { ok: false, error: 'missing_session_id' };
-
-  const session = await getUploadSession(db, sessionId);
-  if (!session) return { ok: false, error: 'session_not_found' };
-
-  if (session.cancelled || session.driveStatus === 'cancelled') {
-    return { ok: true, cancelled: true };
-  }
-
-  if (payload.uploadedBytes !== undefined) {
-    session.uploadedBytes = Number(payload.uploadedBytes);
-  }
-  if (payload.totalBytes !== undefined && Number(payload.totalBytes) > 0) {
-    session.fileSize = Number(payload.totalBytes);
-  }
-  if (payload.progressPct !== undefined) {
-    session.progressPct = Number(payload.progressPct);
-  }
-  if (payload.driveStatus) {
-    const normStatus = String(payload.driveStatus);
-    session.driveStatus = normStatus === 'completed' ? 'done' : normStatus;
-  }
-  if (payload.driveFileId) {
-    session.driveFileId = String(payload.driveFileId);
-  }
-  if (payload.driveWebViewLink || payload.driveLink) {
-    session.driveWebViewLink = String(payload.driveWebViewLink || payload.driveLink);
-  }
-  if (payload.driveError || payload.error) {
-    session.driveError = String(payload.driveError || payload.error);
-  }
-
-  await saveUploadSession(db, session);
-
-  // Clean up completed or failed job from `pending_large_drive_jobs`, or refresh `dispatchedAt` while actively streaming
-  if (db && typeof db.prepare === 'function') {
-    try {
-      const row = await get(
-        db,
-        "SELECT value FROM settings WHERE key = 'pending_large_drive_jobs' LIMIT 1",
-      ).catch(() => null);
-      const raw = row?.[0] ?? row?.value ?? null;
-      if (raw) {
-        const jobs = JSON.parse(String(raw));
-        if (Array.isArray(jobs)) {
-          let nextJobs;
-          if (session.driveStatus === 'done' || session.driveStatus === 'failed' || session.driveStatus === 'cancelled') {
-            nextJobs = jobs.filter((j) => j && j.sessionId !== session.id);
-          } else {
-            nextJobs = jobs.map((j) =>
-              j && j.sessionId === session.id ? { ...j, dispatchedAt: Date.now() } : j,
-            );
-          }
-          await run(
-            db,
-            "INSERT INTO settings(key,value) VALUES('pending_large_drive_jobs',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [JSON.stringify(nextJobs)],
-          ).catch(() => {});
-        }
-      }
-    } catch {
-      // Ignore queue update error
-    }
-  }
-
-  if (session.userChatId && session.statusMessageId && bot?.editMessageText) {
-    const view = await renderDualUploadSessionMessage(db, session);
-    await bot
-      .editMessageText(view.text, {
-        chat_id: session.userChatId,
-        message_id: session.statusMessageId,
-        parse_mode: 'HTML',
-        reply_markup: view.reply_markup,
-      })
-      .catch(() => {});
-  }
-
-  return { ok: true, cancelled: false, session };
 }

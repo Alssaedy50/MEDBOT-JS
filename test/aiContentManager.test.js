@@ -738,8 +738,10 @@ test('6. Retry Engine recovers failed processing jobs', async () => {
 test('7. Cloudflare Worker bundle graph has zero static node:* imports and valid deploy schema exports', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
-  const { PLATFORM_CONTROL_SCHEMA_SQL } = await import('../src/platform/schema.js');
-  assert.ok(typeof PLATFORM_CONTROL_SCHEMA_SQL === 'string' && PLATFORM_CONTROL_SCHEMA_SQL.includes('platform_colleges'));
+  const { CONTENT_MANAGER_SCHEMA_STATEMENTS } = await import('../src/contentManager/schema.js');
+  const { D1_SCHEMA_STATEMENTS } = await import('../src/db/d1/migrations.js');
+  assert.ok(Array.isArray(CONTENT_MANAGER_SCHEMA_STATEMENTS) && CONTENT_MANAGER_SCHEMA_STATEMENTS.length >= 3);
+  assert.ok(Array.isArray(D1_SCHEMA_STATEMENTS) && D1_SCHEMA_STATEMENTS.length >= 10);
 
   // Walk transitive relative imports starting from src/worker.js
   const rootDir = process.cwd();
@@ -770,4 +772,177 @@ test('7. Cloudflare Worker bundle graph has zero static node:* imports and valid
 
   assert.ok(visited.size >= 15, 'Should inspect full transitive Worker dependency graph');
 });
+
+test('8. Single-college secret vault + AI config UI supports cm_key_set and cm_key_del cleanly', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  await run(db, 'INSERT INTO admins(telegram_id, role, username) VALUES (?, ?, ?)', [1001, 'owner', 'owner']);
+
+  const {
+    setSingleCollegeSecret,
+    getSingleCollegeSecretsMap,
+    deleteSingleCollegeSecret,
+  } = await import('../src/security/workerSecretVault.js');
+  const { buildAiConfigScreen, handleContentManagerCallback } = await import('../src/contentManager/index.js');
+
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001', COLLEGE_SECRET_KEY: 'unit-test-secret' };
+  await setSingleCollegeSecret(db, env, 'GEMINI_API_KEY', 'AIzaTestSecret123456');
+
+  const secretsMap = await getSingleCollegeSecretsMap(db, env);
+  assert.equal(secretsMap.GEMINI_API_KEY, 'AIzaTestSecret123456');
+
+  const aiScreen = await buildAiConfigScreen(db, { id: 1001 }, env);
+  const cbs = aiScreen.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(cbs.includes('cm_key_set:GEMINI_API_KEY'));
+  assert.ok(cbs.includes('cm_key_del:GEMINI_API_KEY'));
+  assert.ok(!cbs.some((c) => c.startsWith('cs_') || c.startsWith('pf_')));
+
+  // Simulate cm_key_del:GEMINI_API_KEY callback
+  let editedText = '';
+  const fakeCtx = {
+    data: 'cm_key_del:GEMINI_API_KEY',
+    db,
+    from: { id: 1001 },
+    userData: {},
+    answer: async () => {},
+    editMessageText: async (txt) => {
+      editedText = txt;
+    },
+  };
+  assert.ok(aiScreen.text.includes('AIza'));
+  await handleContentManagerCallback(fakeCtx, null, env);
+  assert.ok(editedText.includes('Google Gemini'));
+  assert.ok(!editedText.includes('AIza'));
+
+  await deleteSingleCollegeSecret(db, 'GEMINI_API_KEY');
+  const afterMap = await getSingleCollegeSecretsMap(db, env);
+  assert.equal(afterMap.GEMINI_API_KEY, undefined);
+});
+
+test('9. Concurrent batch classification + strictly sequential insertion & same-folder duplicate/revision guard', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const pharm = await addFolder(db, y1, 'علم الأدوية (Pharmacology)', 'subject');
+  const lec = await addFolder(db, pharm, 'محاضرات', 'document');
+
+  // Batch burst: item 1 carries context ("السنة الأولى فارما محاضرات"), items 2 & 3 rely on shared batch context
+  const batchRes = await ingestTelegramBatch({
+    db,
+    bot,
+    env,
+    concurrency: 3,
+    messages: [
+      {
+        message_id: 1,
+        chat: { id: -100555, type: 'channel', title: 'Input Ch' },
+        document: {
+          file_id: 'f_ph_1',
+          file_unique_id: 'u_ph_1',
+          file_name: 'Pharmacology_Lecture_1.pdf',
+          mime_type: 'application/pdf',
+        },
+        caption: 'السنة الأولى فارما محاضرات',
+      },
+      {
+        message_id: 2,
+        chat: { id: -100555, type: 'channel', title: 'Input Ch' },
+        document: {
+          file_id: 'f_ph_2',
+          file_unique_id: 'u_ph_2',
+          file_name: 'Pharmacology_Lecture_2.pdf',
+          mime_type: 'application/pdf',
+        },
+        caption: 'السنة الأولى فارما محاضرات',
+      },
+      {
+        message_id: 3,
+        chat: { id: -100555, type: 'channel', title: 'Input Ch' },
+        document: {
+          file_id: 'f_ph_3',
+          file_unique_id: 'u_ph_3',
+          file_name: 'Pharmacology_Lecture_3.pdf',
+          mime_type: 'application/pdf',
+        },
+        caption: 'السنة الأولى فارما محاضرات',
+      },
+    ],
+  });
+
+  assert.equal(batchRes.length, 3);
+  assert.deepEqual(batchRes.map((r) => r.status), ['inserted', 'inserted', 'inserted']);
+
+  // Verify DB content order strictly matches arrival order (1 -> 2 -> 3)
+  const files = await getFiles(db, lec);
+  assert.equal(files.length, 3);
+  const orderedIds = files.map((f) => f[0]).sort((a, b) => a - b);
+  const rowsById = new Map(files.map((f) => [f[0], f[1]]));
+  assert.ok(rowsById.get(orderedIds[0]).includes('1'));
+  assert.ok(rowsById.get(orderedIds[1]).includes('2'));
+  assert.ok(rowsById.get(orderedIds[2]).includes('3'));
+
+  // Re-upload of exact same title under a new file_id is caught as duplicate_folder_title
+  const titleDup = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 4,
+      chat: { id: -100555, type: 'channel', title: 'Input Ch' },
+      document: {
+        file_id: 'f_ph_1_reupload',
+        file_unique_id: 'u_ph_1_reupload',
+        file_name: 'Pharmacology_Lecture_1.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'السنة الأولى فارما محاضرات',
+    },
+  });
+  assert.equal(titleDup.status, 'duplicate');
+  assert.equal(titleDup.reason, 'duplicate_folder_title');
+
+  // Explicit revision (v2 / محدث) with new file_id is allowed into the folder
+  const revUpload = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 5,
+      chat: { id: -100555, type: 'channel', title: 'Input Ch' },
+      document: {
+        file_id: 'f_ph_1_v2',
+        file_unique_id: 'u_ph_1_v2',
+        file_name: 'Pharmacology_Lecture_1_v2_محدث.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'السنة الأولى فارما محاضرات محدث',
+    },
+  });
+  assert.equal(revUpload.status, 'inserted');
+});
+
+test('10. Removed multi-college & platform portal endpoints return 404 while single-college Worker health passes', async () => {
+  const db = createSqliteD1();
+  const env = { DB: db, ADMIN_ID: '1001', BOT_TOKEN: '123:abc' };
+
+  const healthRes = await worker.fetch(new Request('https://medbot.example.com/health'), env);
+  assert.equal(healthRes.status, 200);
+  const healthJson = await healthRes.json();
+  assert.equal(healthJson.ok, true);
+
+  const statusRes = await worker.fetch(new Request('https://medbot.example.com/telegram/status'), env);
+  assert.equal(statusRes.status, 200);
+  const statusJson = await statusRes.json();
+  assert.equal(statusJson.ok, true);
+  assert.equal(statusJson.mode, 'single_college_medbot_with_ai_content_manager');
+
+  for (const removedPath of ['/dashboard', '/api/platform/overview', '/platform/status', '/telegram/webhook/college-2']) {
+    const res = await worker.fetch(new Request(`https://medbot.example.com${removedPath}`), env);
+    assert.equal(res.status, 404, `Removed route ${removedPath} must return 404`);
+  }
+});
+
 
