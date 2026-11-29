@@ -1031,14 +1031,18 @@ export async function classifyAcademicResource({
   const videoResource = descriptor.detectedType === 'video';
   const audioResource = descriptor.detectedType === 'audio';
   const photoResource = descriptor.detectedType === 'photo';
+  const leafWords = normalizedLeaf.split(/\s+/);
   const isBookOrReferenceFolder =
-    /\\b(book|books|textbook|reference|references)\\b|كتاب|كتب|مراجع|مرجع/.test(normalizedLeaf) ||
+    leafWords.some((word) => ['book', 'books', 'textbook', 'reference', 'references'].includes(word)) ||
+    /كتاب|كتب|مراجع|مرجع/.test(normalizedLeaf) ||
     ['book', 'books', 'reference', 'references'].includes(leafType);
   const isVideoOnlyFolder =
-    /\\b(video|videos|recording|recordings)\\b|فيديو|فيديوهات|تسجيلات مرئية/.test(normalizedLeaf) ||
+    leafWords.some((word) => ['video', 'videos', 'recording', 'recordings'].includes(word)) ||
+    /فيديو|فيديوهات|تسجيلات مرئية/.test(normalizedLeaf) ||
     ['video', 'videos'].includes(leafType);
   const isAudioOnlyFolder =
-    /\\b(audio|recordings|podcast)\\b|صوت|صوتيات|تسجيلات صوتية/.test(normalizedLeaf) ||
+    leafWords.some((word) => ['audio', 'recordings', 'podcast'].includes(word)) ||
+    /صوت|صوتيات|تسجيلات صوتية/.test(normalizedLeaf) ||
     ['audio', 'recordings'].includes(leafType);
 
   const incompatibleMediaDestination =
