@@ -1210,7 +1210,8 @@ async function dispatchTelegramUpdate(update, { env }) {
     if (proposalEditReply) return proposalEditReply;
 
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat));
+      const forwardedOrigin = ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || null;
+      const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat)) || (forwardedOrigin && (await isConfiguredInputGroup(ctx.db, forwardedOrigin)));
       if (configuredInput) {
         await ingestTelegramAcademicMessage({
           db: ctx.db,
@@ -1442,10 +1443,9 @@ async function dispatchTelegramUpdate(update, { env }) {
   };
 
   handlers.media = async (ctx) => {
-    if (ctx.message?.is_automatic_forward) return null;
-
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat));
+      const forwardedOrigin = ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || null;
+      const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat)) || (forwardedOrigin && (await isConfiguredInputGroup(ctx.db, forwardedOrigin)));
       if (configuredInput) {
         await ingestTelegramAcademicMessage({
           db: ctx.db,
