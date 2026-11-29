@@ -119,39 +119,36 @@ export async function isOwnArchiveMessage(db, message, env = {}) {
  *  - Explicitly registered channels/groups in `ingestion_sources`
  *  - Multi-channel/group mode (`allow_any_input_channel`, enabled by default unless `input_strict_whitelist === '1'` or an explicit `env.INPUT_CHANNEL_ID` is locked with `STRICT_INPUT_CHANNEL=1`).
  */
-export async function isAuthorizedInputSource(db, { chat, from }, env = {}) {
+export async function isAuthorizedInputSource(db, { chat, from, forwardChat = null }, env = {}) {
   await ensureContentManagerSchema(db);
   const chatId = String(chat?.id ?? '');
   const chatUsername = chat?.username ? `@${chat.username}`.toLowerCase() : '';
   const chatType = String(chat?.type || 'private');
+  const sourceChat = forwardChat && (forwardChat.id || forwardChat.username) ? forwardChat : chat;
+  const sourceChatId = String(sourceChat?.id ?? chatId);
+  const sourceChatUsername = sourceChat?.username ? `@${sourceChat.username}`.toLowerCase() : chatUsername;
 
-  // Never allow the Archive Channel as an input source
+  // Never allow the Archive Channel either as the delivery chat or forwarded origin.
   const archiveChannel = (await resolveWorkerArchiveChannelAsync(db, env)).toLowerCase();
-  if (archiveChannel && (archiveChannel === chatId || (chatUsername && archiveChannel === chatUsername))) {
-    return false;
-  }
+  if (
+    archiveChannel &&
+    [chatId, sourceChatId, chatUsername, sourceChatUsername].some((value) => value && archiveChannel === String(value).toLowerCase())
+  ) return false;
 
-  // Private chat: only the Platform Owner is authorized
-  if (chatType === 'private') {
-    return isStrictPlatformOwner(db, from?.id ?? chat?.id, env);
-  }
+  // Private chat: only the Platform Owner is authorized.
+  if (chatType === 'private') return isStrictPlatformOwner(db, from?.id ?? chat?.id, env);
 
-  // Check explicit configured input channel in env or settings
+  // Automatic forwards arrive in a discussion group; authorize against the
+  // original channel when that channel is a registered input source.
   const envInput = normalizeChatIdentifier(env?.INPUT_CHANNEL_ID || env?.MEDBOT_INPUT_CHANNEL || '').toLowerCase();
   const settingRow = await get(
     db,
-    "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1",
+    "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1',
   ).catch(() => null);
   const settingInput = normalizeChatIdentifier(settingRow?.[0] || '').toLowerCase();
+  if (envInput && (envInput === sourceChatId.toLowerCase() || (sourceChatUsername && envInput === sourceChatUsername))) return true;
+  if (settingInput && (settingInput === sourceChatId.toLowerCase() || (sourceChatUsername && settingInput === sourceChatUsername))) return true;
 
-  if (envInput && (envInput === chatId || (chatUsername && envInput === chatUsername))) {
-    return true;
-  }
-  if (settingInput && (settingInput === chatId || (chatUsername && settingInput === chatUsername))) {
-    return true;
-  }
-
-  // Check `ingestion_sources` table
   const collegeId = String(env?.COLLEGE_ID || 'default');
   const rows = await all(
     db,
@@ -159,13 +156,15 @@ export async function isAuthorizedInputSource(db, { chat, from }, env = {}) {
     [collegeId],
   ).catch(() => []);
   for (const [savedChatId, enabled] of rows) {
-    const normSaved = String(savedChatId || '').toLowerCase();
-    if (normSaved === chatId || (chatUsername && normSaved === chatUsername)) {
-      return Number(enabled) === 1;
-    }
+    const normalized = String(savedChatId || '').toLowerCase();
+    if (
+      normalized === sourceChatId.toLowerCase() ||
+      (sourceChatUsername && normalized === sourceChatUsername) ||
+      normalized === chatId.toLowerCase() ||
+      (chatUsername && normalized === chatUsername)
+    ) return Number(enabled) === 1;
   }
 
-  // Check if strict whitelist mode is enforced
   const strictRow = await get(
     db,
     "SELECT value FROM settings WHERE key = 'input_strict_whitelist' LIMIT 1",
@@ -174,12 +173,7 @@ export async function isAuthorizedInputSource(db, { chat, from }, env = {}) {
     String(strictRow?.[0] ?? '') === '1' ||
     String(env?.STRICT_INPUT_CHANNEL ?? '') === '1' ||
     Boolean(envInput && String(env?.STRICT_INPUT_CHANNEL ?? '') !== '0' && rows.length === 0 && !settingInput && env?.STRICT_INPUT_CHANNEL !== undefined);
-
-  if (isStrict) {
-    return false;
-  }
-
-  // If a sender user is present in a group/supergroup and is the owner, or if it's a channel/group post in multi-source mode
+  if (isStrict) return false;
   return true;
 }
 
@@ -683,7 +677,8 @@ export async function ingestTelegramAcademicMessage({
   // 2. Source Authorization Check
   const chat = message.chat || {};
   const from = message.from || null;
-  const authorized = await isAuthorizedInputSource(db, { chat, from }, env);
+  const forwardChat = message.forward_from_chat || message.forward_origin?.chat || null;
+  const authorized = await isAuthorizedInputSource(db, { chat, from, forwardChat }, env);
   if (!authorized) {
     await recordContentManagerAudit(db, {
       actorId: from?.id ?? null,
