@@ -143,7 +143,7 @@ export async function isAuthorizedInputSource(db, { chat, from, forwardChat = nu
   const envInput = normalizeChatIdentifier(env?.INPUT_CHANNEL_ID || env?.MEDBOT_INPUT_CHANNEL || '').toLowerCase();
   const settingRow = await get(
     db,
-    "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1',
+    "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1",
   ).catch(() => null);
   const settingInput = normalizeChatIdentifier(settingRow?.[0] || '').toLowerCase();
   if (envInput && (envInput === sourceChatId.toLowerCase() || (sourceChatUsername && envInput === sourceChatUsername))) return true;
