@@ -317,71 +317,14 @@ async function dispatchTelegramUpdate(update, { env }) {
   const bot = telegramBot(env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN);
   if (!bot) throw new Error('telegram_bot_token_not_configured');
 
-  // Support direct channel posts in Input Channels and the Archive Channel
+  // Support direct channel posts in configured Input Channels and Archive Channel.
+  // Automatically handles /connect_archive, /connect_input, and AI-powered
+  // academic content classification, auto-insertion, compact archiving, and
+  // owner approval requests when no suitable existing section exists.
   const channelPost = update?.channel_post || update?.edited_channel_post;
   if (channelPost && channelPost.chat?.id) {
-    if (isDedicatedContentManagerMode(env)) {
-      await handleContentManagerChannelPost(update, { db: env.DB, bot, env });
-      return null;
-    }
-
-    const postText = String(channelPost.text || channelPost.caption || '').trim();
-    if (/^\/(connect_archive|link_archive)\b/i.test(postText)) {
-      const chId = String(channelPost.chat.id);
-      await run(
-        env.DB,
-        "INSERT INTO settings(key,value) VALUES('archive_channel_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [chId],
-      ).catch(() => {});
-      await bot.sendMessage(
-        channelPost.chat.id,
-        `✅ <b>تم ربط هذه القناة كقناة أرشيف واسترداد سحابي رسمية لبوت MEDBOT!</b>\n📡 معرّف القناة: <code>${chId}</code>`,
-      ).catch(() => {});
-      return null;
-    }
-
-    if (!update?.edited_channel_post) {
-      const isMediaPost = Boolean(
-        channelPost.document || channelPost.video || channelPost.photo || channelPost.audio || channelPost.voice,
-      );
-      if (!isMediaPost && postText && (await hasActiveDualUploadTextPrompt(env.DB, channelPost.chat.id, null))) {
-        const fakeCtx = {
-          db: env.DB,
-          chatId: channelPost.chat.id,
-          from: channelPost.from || (env.ADMIN_ID ? { id: Number(env.ADMIN_ID) } : null),
-          message: channelPost,
-          userData: {},
-          reply: (t, opts = {}) => bot.sendMessage(channelPost.chat.id, t, opts),
-        };
-        await handleDualUploadNewFolderText(fakeCtx, postText, bot, env).catch(() => {});
-        return null;
-      }
-
-      const channelTarget =
-        (await resolveWorkerArchiveChannelAsync(env.DB, env)) || String(channelPost.chat.id);
-      const wiz = await startInteractiveUploadWizard({
-        bot,
-        message: channelPost,
-        channelTarget,
-        db: env.DB,
-        env,
-        isDirectChannelPost: true,
-      });
-      if (wiz.ok) {
-        const sent = await bot
-          .sendMessage(channelPost.chat.id, wiz.summaryText, {
-            parse_mode: 'HTML',
-            reply_markup: wiz.replyMarkup,
-            reply_to_message_id: channelPost.message_id,
-          })
-          .catch(() => null);
-        if (sent?.message_id && wiz.session) {
-          wiz.session.statusMessageId = sent.message_id;
-          await saveUploadSession(env.DB, wiz.session);
-        }
-      }
-      return null;
-    }
+    await handleContentManagerChannelPost(update, { db: env.DB, bot, env });
+    return null;
   }
 
   const platformDb = env.PLATFORM_DB || env.DB;
@@ -528,6 +471,14 @@ async function dispatchTelegramUpdate(update, { env }) {
       if (command === 'admin') {
         const menu = await buildWorkerAdmin(ctx.db, ctx.from, env);
         return ctx.reply(menu.text, { reply_markup: menu.reply_markup, parse_mode: 'HTML' });
+      }
+      if (command === 'content_ai') {
+        const cmHome = await buildContentManagerHome(ctx.db, ctx.from, env);
+        return ctx.reply(cmHome.text, { reply_markup: cmHome.reply_markup, parse_mode: 'HTML' });
+      }
+      if (command === 'approvals') {
+        const approvals = await buildPendingApprovalsScreen(ctx.db, ctx.from, env);
+        return ctx.reply(approvals.text, { reply_markup: approvals.reply_markup, parse_mode: 'HTML' });
       }
       if (command === 'ask') {
         ctx.userData.ai_chat = true;
@@ -1215,16 +1166,36 @@ async function dispatchTelegramUpdate(update, { env }) {
     },
   };
 
+  async function isConfiguredInputGroup(db, chat) {
+    if (!chat?.id) return false;
+    const cid = String(chat.id);
+    const cname = chat.username ? `@${chat.username}`.toLowerCase() : '';
+    const envInput = String(env?.INPUT_CHANNEL_ID || env?.MEDBOT_INPUT_CHANNEL || '').trim().toLowerCase();
+    if (envInput && (envInput === cid || (cname && envInput === cname))) return true;
+    const settingRow = await get(db, "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1").catch(() => null);
+    const setVal = String(settingRow?.[0] || '').trim().toLowerCase();
+    if (setVal && (setVal === cid || (cname && setVal === cname))) return true;
+    const collegeId = String(env?.COLLEGE_ID || 'default');
+    const srcRow = await get(
+      db,
+      'SELECT enabled FROM ingestion_sources WHERE college_id = ? AND (LOWER(chat_id) = ? OR LOWER(chat_id) = ?) LIMIT 1',
+      [collegeId, cid.toLowerCase(), cname || '__none__'],
+    ).catch(() => null);
+    return Boolean(srcRow && Number(srcRow[0]) === 1);
+  }
+
   handlers.message = async (ctx) => {
-    if (isDedicatedContentManagerMode(env) && ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      await ingestTelegramAcademicMessage({
-        db: ctx.db,
-        bot,
-        env,
-        message: ctx.message,
-        updateId: update?.update_id ?? null,
-        notifyOwnerChatOnAutoInsert: false,
-      });
+    if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
+      if (isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat))) {
+        await ingestTelegramAcademicMessage({
+          db: ctx.db,
+          bot,
+          env,
+          message: ctx.message,
+          updateId: update?.update_id ?? null,
+          notifyOwnerChatOnAutoInsert: false,
+        });
+      }
       return null;
     }
 
@@ -1411,19 +1382,19 @@ async function dispatchTelegramUpdate(update, { env }) {
   handlers.media = async (ctx) => {
     if (ctx.message?.is_automatic_forward) return null;
 
-    if (isDedicatedContentManagerMode(env) && ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      await ingestTelegramAcademicMessage({
-        db: ctx.db,
-        bot,
-        env,
-        message: ctx.message,
-        updateId: update?.update_id ?? null,
-        notifyOwnerChatOnAutoInsert: false,
-      });
+    if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
+      if (isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat))) {
+        await ingestTelegramAcademicMessage({
+          db: ctx.db,
+          bot,
+          env,
+          message: ctx.message,
+          updateId: update?.update_id ?? null,
+          notifyOwnerChatOnAutoInsert: false,
+        });
+      }
       return null;
     }
-
-    if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') return null;
 
     const gateResponse = await enforceCollegeAccessAndMembership(ctx, false);
     if (gateResponse) return gateResponse;
@@ -1662,7 +1633,9 @@ export default {
       }
       return json({
         ok: Boolean(env.DB) && !d1Error,
-        mode: isDedicatedContentManagerMode(env) ? 'dedicated_ai_content_manager' : 'legacy_student_bot',
+        mode: isDedicatedContentManagerMode(env)
+          ? 'dedicated_ai_content_manager'
+          : 'full_platform_with_ai_content_manager',
         bot_token_configured: Boolean(env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN),
         webhook_secret_configured: Boolean(env.TELEGRAM_WEBHOOK_SECRET),
         admin_id_configured: Boolean(env.ADMIN_ID),

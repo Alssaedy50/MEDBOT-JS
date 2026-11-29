@@ -129,7 +129,16 @@ export async function showAdminPanel(ctx) {
     capabilityButtons.push(btn('📦 ملف البوت الكامل', 'bundle_confirm'));
   }
 
-  const rows = chunkButtons(capabilityButtons, 2, { maxLabelLength: 20 });
+  const topRows = [];
+  try {
+    if (db.isOwner(userId)) {
+      topRows.push([btn('🧠 إدارة المحتوى بالذكاء الاصطناعي', 'cm_home')]);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  const rows = [...topRows, ...chunkButtons(capabilityButtons, 2, { maxLabelLength: 20 })];
   rows.push([btn('📊 حالة التشغيل', 'admin_runtime')]);
   rows.push([btn('🏠 الرئيسية', 'home')]);
 

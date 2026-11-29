@@ -505,7 +505,7 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
   assert.equal(archivePosts.length, 2);
 });
 
-test('5. Exclusive Bot Purpose & Strict Input-Channel Authorization via Webhook', async () => {
+test('5. Restored Full MEDBOT Platform + Integrated Owner AI Content Manager + Input Channel Webhook', async () => {
   const db = createSqliteD1();
   await ensureContentManagerSchema(db);
   const webhookSecret = 'cm-webhook-secret-2026';
@@ -518,6 +518,11 @@ test('5. Exclusive Bot Purpose & Strict Input-Channel Authorization via Webhook'
     TELEGRAM_WEBHOOK_SECRET: webhookSecret,
     MEDBOT_ARCHIVE_CHANNEL: '-100888999000',
   };
+
+  // Seed a target section so channel_post auto-ingestion can be tested end-to-end
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const anat = await addFolder(db, y1, 'التشريح (Anatomy)', 'subject');
+  const anatLectures = await addFolder(db, anat, 'محاضرات', 'document');
 
   // Intercept outgoing Telegram API calls
   const sentMessages = [];
@@ -535,65 +540,124 @@ test('5. Exclusive Bot Purpose & Strict Input-Channel Authorization via Webhook'
     });
   };
 
-  try {
-    // 1. Non-owner student (8888) sends /start -> blocked with Dedicated Content Manager Notice
-    const studentReq = new Request('https://medbot.example.workers.dev/telegram/webhook', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
-      },
-      body: JSON.stringify({
-        update_id: 7001,
-        message: {
-          message_id: 1,
-          from: { id: 8888, first_name: 'Student' },
-          chat: { id: 8888, type: 'private' },
-          text: '/start',
+  const postWebhook = (body) =>
+    worker.fetch(
+      new Request('https://medbot.example.workers.dev/telegram/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
         },
+        body: JSON.stringify(body),
       }),
+      env,
+      {},
+    );
+
+  try {
+    // 1. Regular student (8888) sends /start -> receives the FULL restored MEDBOT student menu
+    const studentRes = await postWebhook({
+      update_id: 7001,
+      message: {
+        message_id: 1,
+        from: { id: 8888, first_name: 'Student' },
+        chat: { id: 8888, type: 'private' },
+        text: '/start',
+      },
     });
-    const studentRes = await worker.fetch(studentReq, env, {});
     assert.equal(studentRes.status, 200);
     assert.equal(sentMessages.length, 1);
-    assert.match(sentMessages[0].payload.text, /مخصص حصرياً لاستقبال وتصنيف وإدارة الداتا الأكاديمية/);
-
-    // 2. Platform Owner (1001) sends /start -> receives Dedicated Owner Control Interface
-    sentMessages.length = 0;
-    const ownerReq = new Request('https://medbot.example.workers.dev/telegram/webhook', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
-      },
-      body: JSON.stringify({
-        update_id: 7002,
-        message: {
-          message_id: 2,
-          from: { id: 1001, first_name: 'Owner' },
-          chat: { id: 1001, type: 'private' },
-          text: '/start',
-        },
-      }),
-    });
-    const ownerRes = await worker.fetch(ownerReq, env, {});
-    assert.equal(ownerRes.status, 200);
-    assert.equal(sentMessages.length, 1);
-    assert.match(sentMessages[0].payload.text, /نظام MEDBOT الذكي لإدارة واستيعاب المحتوى الأكاديمي/);
-    const callbacks = sentMessages[0].payload.reply_markup.inline_keyboard
+    const studentCallbacks = sentMessages[0].payload.reply_markup.inline_keyboard
       .flat()
       .map((b) => b.callback_data);
-    assert.ok(callbacks.includes('cm_approvals'));
-    assert.ok(callbacks.includes('cm_inserted'));
-    assert.ok(callbacks.includes('cm_duplicates'));
-    assert.ok(callbacks.includes('cm_failed'));
-    assert.ok(callbacks.includes('cm_channels'));
-    assert.ok(callbacks.includes('cm_ai'));
-    assert.ok(callbacks.includes('cm_logs'));
-    assert.ok(!callbacks.includes('resources'), 'Student library button must not be exposed');
-    assert.ok(!callbacks.includes('pf_hub'), 'Multi-college provisioning must not be exposed');
+    assert.ok(studentCallbacks.includes('resources'), 'Student library must be restored');
+    assert.ok(studentCallbacks.includes('assistant'), 'Medical AI assistant must be restored');
+    assert.ok(studentCallbacks.includes('topics'), 'Topics must be restored');
+    assert.ok(studentCallbacks.includes('news'), 'News must be restored');
+    assert.ok(studentCallbacks.includes('contribute'), 'Student contributions must be restored');
+    assert.ok(!studentCallbacks.includes('admin'), 'Student must not see admin button');
+    assert.ok(!studentCallbacks.includes('cm_home'), 'Student must not see AI Content Manager');
 
-    // 3. Test strict input channel whitelist: register -100123456 as the only allowed input channel and enable strict whitelist
+    // 2. Non-owner attempting to open cm_home callback is strictly blocked
+    sentMessages.length = 0;
+    await postWebhook({
+      update_id: 7002,
+      callback_query: {
+        id: 'cb_student_cm',
+        from: { id: 8888, first_name: 'Student' },
+        message: { message_id: 1, chat: { id: 8888, type: 'private' } },
+        data: 'cm_home',
+      },
+    });
+    const studentDenyMsg = sentMessages.find((m) => m.method === 'editMessageText');
+    assert.ok(studentDenyMsg);
+    assert.match(studentDenyMsg.payload.text, /مخصصة حصرياً لمالك المنصة/);
+
+    // 3. Platform Owner (1001) sends /start -> receives FULL MEDBOT main menu including Admin Dashboard
+    sentMessages.length = 0;
+    const ownerStartRes = await postWebhook({
+      update_id: 7003,
+      message: {
+        message_id: 2,
+        from: { id: 1001, first_name: 'Owner' },
+        chat: { id: 1001, type: 'private' },
+        text: '/start',
+      },
+    });
+    assert.equal(ownerStartRes.status, 200);
+    const ownerStartCbs = sentMessages[0].payload.reply_markup.inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.ok(ownerStartCbs.includes('resources'), 'Owner keeps full student/platform main menu');
+    assert.ok(ownerStartCbs.includes('admin'), 'Owner sees complete administration dashboard button');
+
+    // 4. Platform Owner opens /admin -> sees ALL original admin tools PLUS integrated AI Content Manager (`cm_home`)
+    sentMessages.length = 0;
+    await postWebhook({
+      update_id: 7004,
+      message: {
+        message_id: 3,
+        from: { id: 1001, first_name: 'Owner' },
+        chat: { id: 1001, type: 'private' },
+        text: '/admin',
+      },
+    });
+    const adminCbs = sentMessages[0].payload.reply_markup.inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.ok(adminCbs.includes('cm_home'), 'Owner Dashboard must include AI Content Manager button');
+    assert.ok(adminCbs.includes('admin_folders'), 'Owner Dashboard must keep Folders & Content');
+    assert.ok(adminCbs.includes('admin_pending'), 'Owner Dashboard must keep Contributions');
+    assert.ok(adminCbs.includes('admin_archive'), 'Owner Dashboard must keep Archive Channel');
+    assert.ok(adminCbs.includes('admin_settings'), 'Owner Dashboard must keep Platform Settings');
+    assert.ok(adminCbs.includes('admin_ai'), 'Owner Dashboard must keep AI Logs');
+
+    // 5. Platform Owner opens `cm_home` -> sees full AI Content Manager controls + back to admin & home
+    sentMessages.length = 0;
+    await postWebhook({
+      update_id: 7005,
+      callback_query: {
+        id: 'cb_owner_cm',
+        from: { id: 1001, first_name: 'Owner' },
+        message: { message_id: 3, chat: { id: 1001, type: 'private' } },
+        data: 'cm_home',
+      },
+    });
+    const cmEdit = sentMessages.find((m) => m.method === 'editMessageText');
+    assert.ok(cmEdit);
+    assert.match(cmEdit.payload.text, /نظام MEDBOT الذكي لإدارة واستيعاب المحتوى الأكاديمي/);
+    const cmCbs = cmEdit.payload.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+    assert.ok(cmCbs.includes('cm_approvals'));
+    assert.ok(cmCbs.includes('cm_inserted'));
+    assert.ok(cmCbs.includes('cm_duplicates'));
+    assert.ok(cmCbs.includes('cm_failed'));
+    assert.ok(cmCbs.includes('cm_channels'));
+    assert.ok(cmCbs.includes('cm_ai'));
+    assert.ok(cmCbs.includes('cm_logs'));
+    assert.ok(cmCbs.includes('admin'), 'AI Content Manager must link back to full Admin Dashboard');
+    assert.ok(cmCbs.includes('home'), 'AI Content Manager must link back to Main Menu');
+
+    // 6. Configure authorized input channel + strict whitelist -> channel_post automatically ingests & archives!
     await registerAuthorizedInputSource(db, env, {
       ownerId: 1001,
       chatId: '-100123456',
@@ -604,6 +668,30 @@ test('5. Exclusive Bot Purpose & Strict Input-Channel Authorization via Webhook'
       "INSERT INTO settings(key, value) VALUES('input_strict_whitelist', '1') ON CONFLICT(key) DO UPDATE SET value='1'",
     );
 
+    sentMessages.length = 0;
+    const chRes = await postWebhook({
+      update_id: 7006,
+      channel_post: {
+        message_id: 55,
+        chat: { id: -100123456, title: 'Authorized Input Channel', type: 'channel' },
+        document: {
+          file_id: 'file_webhook_anat_1',
+          file_unique_id: 'uid_webhook_anat_1',
+          file_name: 'Year_1_Anatomy_Lecture_3.pdf',
+          mime_type: 'application/pdf',
+        },
+        caption: 'السنة الأولى التشريح محاضرات',
+      },
+    });
+    assert.equal(chRes.status, 200);
+    const insertedFiles = await getFiles(db, anatLectures);
+    assert.equal(insertedFiles.length, 1, 'Authorized input channel post must auto-insert into existing section');
+    assert.ok(
+      sentMessages.some((m) => String(m.payload.chat_id) === '-100888999000'),
+      'Auto-inserted resource must be archived to Archive Channel',
+    );
+
+    // 7. Unauthorized channel post is ignored when strict whitelist is active
     const unauthorizedPost = await ingestTelegramAcademicMessage({
       db,
       env,

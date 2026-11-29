@@ -112,13 +112,17 @@ export {
 };
 
 /**
- * Determine whether the bot is operating in Dedicated Content Manager Mode.
- * Enabled by default unless `env.LEGACY_STUDENT_BOT_MODE === '1'`.
+ * Determine whether the bot is operating in Dedicated Content Manager Mode
+ * (exclusive mode without student menus).
+ *
+ * Defaults to `false` so the full MEDBOT platform (student interface, library,
+ * AI assistant, news, contributions, multi-college architecture, and complete
+ * admin dashboard) is active while the AI Content Management System is
+ * integrated seamlessly into the Owner Dashboard and Input Channel pipeline.
  */
 export function isDedicatedContentManagerMode(env = {}) {
-  if (String(env?.LEGACY_STUDENT_BOT_MODE ?? '') === '1') return false;
-  if (String(env?.DEDICATED_CONTENT_MANAGER ?? 'true').toLowerCase() === 'false') return false;
-  return true;
+  const flag = String(env?.DEDICATED_CONTENT_MANAGER ?? '').trim().toLowerCase();
+  return flag === 'true' || flag === '1';
 }
 
 /**

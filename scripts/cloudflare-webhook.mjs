@@ -43,12 +43,13 @@ if (action === 'set') {
   });
   await telegram('setMyCommands', {
     commands: [
-      { command: 'start', description: '🤖 لوحة التحكم الذكية لإدارة المحتوى الأكاديمي' },
-      { command: 'approvals', description: '⏳ قائمة طلبات موافقة المالك والدفعات المعلقة' },
-      { command: 'stats', description: '📊 إحصائيات المعالجة والإدراج والأرشفة' },
-      { command: 'failed', description: '⚠️ المهام الفاشلة وإعادة المحاولة' },
-      { command: 'duplicates', description: '♻️ تقرير منع التكرار' },
-      { command: 'logs', description: '📜 سجل التدقيق والعمليات (Audit Log)' },
+      { command: 'start', description: '🏠 القائمة الرئيسية للمنصة' },
+      { command: 'search', description: '🔎 البحث الذكي في المقررات والمراجع' },
+      { command: 'ask', description: '🤖 المساعد الطبي الذكي' },
+      { command: 'contribute', description: '📤 إرسال مساهمة طلابية' },
+      { command: 'admin', description: '🛠 لوحة إدارة الكلية والمحتوى' },
+      { command: 'content_ai', description: '🧠 إدارة المحتوى بالذكاء الاصطناعي (للمالك)' },
+      { command: 'setup', description: '⚙️ إعدادات البوت والقناة ومفاتيح الذكاء الاصطناعي' },
     ],
   }).catch(() => null);
   console.log('Webhook set: ' + Boolean(result) + (hadError ? ' (cleared stuck pending updates after error: ' + before.last_error_message + ')' : ''));

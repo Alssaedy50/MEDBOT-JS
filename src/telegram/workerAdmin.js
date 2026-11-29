@@ -78,7 +78,7 @@ function nodeIcon(type) {
   }[String(type ?? '').toLowerCase()] ?? '📁');
 }
 
-export async function buildWorkerAdmin(db, user) {
+export async function buildWorkerAdmin(db, user, env = {}) {
   const id = Number(user.id);
   if (!(await isAdmin(db, id))) {
     return { text: '🔒 هذه المنطقة مخصصة للمشرفين المعتمدين فقط.', reply_markup: kb(home) };
@@ -122,7 +122,30 @@ export async function buildWorkerAdmin(db, user) {
     items.push(btn('👥 إدارة المشرفين', 'admin_admins'));
   }
 
-  const rows = packButtons(items, 2);
+  const configuredOwner = Number.parseInt(
+    String(env?.PLATFORM_OWNER_ID || env?.ADMIN_ID || '').trim(),
+    10,
+  );
+  const callerIsOwner =
+    (Number.isSafeInteger(configuredOwner) && configuredOwner > 0 && id === configuredOwner) ||
+    (await isOwner(db, id).catch(() => false));
+
+  const topRows = [];
+  if (callerIsOwner) {
+    const pendingAiRow = await get(
+      db,
+      "SELECT COUNT(*) FROM ingestion_jobs WHERE status = 'pending_approval'",
+    ).catch(() => [0]);
+    const pendingAi = Number(pendingAiRow?.[0] ?? 0);
+    topRows.push([
+      btn(
+        '🧠 إدارة المحتوى بالذكاء الاصطناعي' + (pendingAi ? ` (${pendingAi})` : ''),
+        'cm_home',
+      ),
+    ]);
+  }
+
+  const rows = [...topRows, ...packButtons(items, 2)];
   rows.push([btn('📊 حالة التشغيل', 'admin_runtime'), btn('🏠 الرئيسية', 'home')]);
   return {
     text: '🛠 <b>إدارة المنصة</b>\n\nاختر القسم أو الأداة التي تريد إدارتها:',

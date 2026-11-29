@@ -59,7 +59,13 @@ import {
   handlePlatformOwnerText,
   verifyUserPlatformMembership,
 } from '../platform/index.js';
-import { handleContentManagerCallback } from '../contentManager/index.js';
+import {
+  buildChannelsConfigScreen,
+  buildContentManagerHome,
+  handleContentManagerCallback,
+  isStrictPlatformOwner,
+  registerAuthorizedInputSource,
+} from '../contentManager/index.js';
 
 function getSqliteD1Adapter() {
   return {
@@ -197,6 +203,7 @@ export function registerHandlers() {
   // never consumed by a broader flow.
   registerTextHandler('platformOwnerWizard', handlePlatformOwnerWizardText);
   registerTextHandler('collegeSetupWizard', handleCollegeSetupWizardText);
+  registerTextHandler('contentManagerInput', handleContentManagerInputText);
   registerTextHandler('dualUploadWizard', handleDualUploadWizardText);
   registerTextHandler('news', news.handleNewsText);
   registerTextHandler('adminUploadCustomTitle', adminFolders.handleUploadCustomTitleText);
@@ -278,6 +285,7 @@ export function registerHandlers() {
   registerCommand('bundle', bundleCommand);
   registerCommand('platform', platformCommand);
   registerCommand('setup', setupCommand);
+  registerCommand('content_ai', contentAiCommand);
   registerCommand('cancel', cancelCommand);
   registerCommand('text', unhandledText);
 }
@@ -442,10 +450,44 @@ async function platformCommand(ctx) {
   await ctx.reply(hub.text, { reply_markup: hub.reply_markup, parse_mode: 'HTML' });
 }
 
+async function handleContentManagerInputText(ctx) {
+  if (ctx.kind !== 'message' || !ctx.userData?.cm_waiting_input_channel) return false;
+  const text = String(ctx.text ?? '').trim();
+  if (!text || text.startsWith('/')) return false;
+  const d1Adapter = getSqliteD1Adapter();
+  if (!(await isStrictPlatformOwner(d1Adapter, ctx.from?.id, process.env))) return false;
+  ctx.userData.cm_waiting_input_channel = false;
+  const fwdChat =
+    ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.sender_chat;
+  const targetId = fwdChat?.id
+    ? String(fwdChat.id)
+    : fwdChat?.username
+      ? `@${fwdChat.username}`
+      : text;
+  const res = await registerAuthorizedInputSource(d1Adapter, process.env, {
+    ownerId: ctx.from.id,
+    chatId: targetId,
+    chatTitle: fwdChat?.title || null,
+    chatType: fwdChat?.type || 'channel',
+  });
+  const menu = await buildChannelsConfigScreen(d1Adapter, ctx.from, process.env);
+  await ctx.reply(`${res.text}\n\n${menu.text}`, {
+    reply_markup: menu.reply_markup,
+    parse_mode: 'HTML',
+  });
+  return true;
+}
+
 async function setupCommand(ctx) {
   const d1Adapter = getSqliteD1Adapter();
   const setupMenu = await buildCollegeSetupMenu(d1Adapter, d1Adapter, ctx.from, process.env);
   await ctx.reply(setupMenu.text, { reply_markup: setupMenu.reply_markup, parse_mode: 'HTML' });
+}
+
+async function contentAiCommand(ctx) {
+  const d1Adapter = getSqliteD1Adapter();
+  const screen = await buildContentManagerHome(d1Adapter, ctx.from, process.env);
+  await ctx.reply(screen.text, { reply_markup: screen.reply_markup, parse_mode: 'HTML' });
 }
 
 async function bundleRoute(ctx) {
