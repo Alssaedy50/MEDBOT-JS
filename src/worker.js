@@ -1210,7 +1210,8 @@ async function dispatchTelegramUpdate(update, { env }) {
     if (proposalEditReply) return proposalEditReply;
 
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      if (isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat))) {
+      const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat));
+      if (configuredInput) {
         await ingestTelegramAcademicMessage({
           db: ctx.db,
           bot,
@@ -1219,6 +1220,11 @@ async function dispatchTelegramUpdate(update, { env }) {
           updateId: update?.update_id ?? null,
           notifyOwnerChatOnAutoInsert: false,
         });
+      } else if (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env)) {
+        return ctx.reply(
+          '⚠️ لم تتم معالجة هذا الملف لأن المجموعة الحالية غير مسجلة كمصدر إدخال. اربط المجموعة من إعدادات مدير المحتوى ثم أعد إرسال الملف.',
+          { parse_mode: 'HTML' },
+        );
       }
       return null;
     }
@@ -1439,7 +1445,8 @@ async function dispatchTelegramUpdate(update, { env }) {
     if (ctx.message?.is_automatic_forward) return null;
 
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      if (isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat))) {
+      const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat));
+      if (configuredInput) {
         await ingestTelegramAcademicMessage({
           db: ctx.db,
           bot,
@@ -1448,6 +1455,11 @@ async function dispatchTelegramUpdate(update, { env }) {
           updateId: update?.update_id ?? null,
           notifyOwnerChatOnAutoInsert: false,
         });
+      } else if (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env)) {
+        return ctx.reply(
+          '⚠️ لم تتم معالجة هذا الملف لأن المجموعة الحالية غير مسجلة كمصدر إدخال. اربط المجموعة من إعدادات مدير المحتوى ثم أعد إرسال الملف.',
+          { parse_mode: 'HTML' },
+        );
       }
       return null;
     }
