@@ -330,7 +330,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
 
   const bot = createFakeBot({
     fileContentsById: {
-      file_ambiguous_scan: 'Second Year Semester 1 Cardiovascular Block Pathology theory Lecturer: Dr Mahmoud Al-Salehi Lecture 4 Myocardial Infarction',
+      file_ambiguous_scan: 'Second Year Semester 1 Cardiovascular Block Pathology theory Lecturer: د. محمود الصالحي Lecture 4 Myocardial Infarction',
     },
   });
 
