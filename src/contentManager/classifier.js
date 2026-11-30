@@ -1236,7 +1236,26 @@ export async function classifyAcademicResource({
   const matchedHasTeachingMode = matchedChain.some((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasPresenter = matchedChain.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'slides', 'transcripts', 'links', 'general'].includes(String(node.nodeType || '').toLowerCase()));
-  const completeAcademicPath = matchedHasYear && matchedHasTerm && matchedHasSubject && matchedHasTeachingMode && matchedHasPresenter && matchedHasResourceCategory;
+  const matchedPresenterNodes = matchedChain.filter((node) => ['doctor', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
+  const yearChildren = matchedYearNode
+    ? tree.nodes.filter((node) => Number(node.parentId) === Number(matchedYearNode.id) && String(node.nodeType || '').toLowerCase() === 'term')
+    : [];
+  const subjectChildren = matchedSubjectNode
+    ? tree.nodes.filter((node) => Number(node.parentId) === Number(matchedSubjectNode.id))
+    : [];
+  const hasBothTerms = yearChildren.length >= 2;
+  const hasTheory = subjectChildren.some((node) => String(node.nodeType || '').toLowerCase() === 'theory');
+  const hasPractical = subjectChildren.some((node) => String(node.nodeType || '').toLowerCase() === 'practical');
+  const modeChildren = subjectChildren.filter((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
+  const hasPresenterFoldersInBothModes = matchedPresenterNodes.length > 0 && modeChildren.length >= 2 &&
+    matchedPresenterNodes.every((presenter) => modeChildren.every((mode) =>
+      tree.nodes.some((node) =>
+        Number(node.parentId) === Number(mode.id) &&
+        String(node.nodeType || '').toLowerCase() === String(presenter.nodeType || '').toLowerCase() &&
+        normalizeAcademicToken(node.name) === normalizeAcademicToken(presenter.name)
+      )
+    ));
+  const completeAcademicPath = matchedHasYear && matchedHasTerm && hasBothTerms && matchedHasSubject && hasTheory && hasPractical && matchedHasTeachingMode && matchedHasPresenter && matchedHasResourceCategory && hasPresenterFoldersInBothModes;
 
   if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD && completeAcademicPath) {
     return {
