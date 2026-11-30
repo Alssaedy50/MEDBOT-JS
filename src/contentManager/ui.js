@@ -331,6 +331,7 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
       [btn('✅ اعتماد إنشاء المسار وإدراج الملف', `cm_app_create:${id}`)],
       [btn('📦 اعتماد المسار وإدراج كل ملفات الدفعة', `cm_app_batch_create:${id}`)],
       [btn('🧭 استكمال المعلومات وتعديل الأسماء', `cm_app_edit:${id}`)],
+      ...(caption ? [[btn('📝 عرض النص الأصلي كاملاً', `cm_app_caption:${id}`)]] : []),
       [btn('📂 اختيار قسم موجود يدوياً', `cm_app_pick:${id}:0`)],
       [btn('⏳ تأجيل', `cm_app_postpone:${id}`), btn('❌ رفض', `cm_app_reject:${id}`)],
       [btn('⬅️ رجوع لطابور الموافقات', 'cm_approvals')],
