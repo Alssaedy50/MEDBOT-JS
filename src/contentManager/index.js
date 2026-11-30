@@ -606,8 +606,6 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
       const subjectIndex = segments.findIndex((segment) => String(segment.nodeType || '').toLowerCase() === 'subject');
       segments.splice(subjectIndex >= 0 ? subjectIndex + 1 : 0, 0, modeSegment);
     }
-    const reconciledSegments = await reconcileProposalSegments(db, Number(row[5] || 0), meta, type, segments);
-    segments.splice(0, segments.length, ...reconciledSegments);
     const reconciledSegments = await reconcileProposalSegments(db, Number(row[5] || 0), meta, String(row[2] || 'doc'), segments);
     segments.splice(0, segments.length, ...reconciledSegments);
     const pathDisplay = await buildProposalPathDisplay(db, Number(row[5] || 0), segments);
@@ -643,6 +641,8 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     const section = segments.find((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
     if (section) { section.name = meta.section; section.nodeType = type; }
     else segments.push({ name: meta.section, nodeType: type });
+    const reconciledSegments = await reconcileProposalSegments(db, Number(row[5] || 0), meta, type, segments);
+    segments.splice(0, segments.length, ...reconciledSegments);
     const pathDisplay = await buildProposalPathDisplay(db, Number(row[5] || 0), segments);
     await run(db, 'UPDATE ingestion_jobs SET detected_type = ?, extracted_metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [type, JSON.stringify(meta), jobId]);
     if (Number(row[4] || 0)) await run(db, 'UPDATE structure_proposals SET proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ? WHERE id = ?', [JSON.stringify(segments), pathDisplay, JSON.stringify(meta), Number(row[4])]);
