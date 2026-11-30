@@ -419,8 +419,13 @@ test('3. Duplicate Prevention & Self-Archive Loop Protection', async () => {
   };
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
-  const anat = await addFolder(db, y1, 'التشريح (Anatomy)', 'subject');
-  const lectures = await addFolder(db, anat, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const anat = await addFolder(db, sem1, 'التشريح (Anatomy)', 'subject');
+  const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
+  const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
+  const anatDoctor = await addFolder(db, anatTheory, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, anatPractical, 'د. عارف عبد المغني', 'doctor');
+  const lectures = await addFolder(db, anatDoctor, 'محاضرات', 'document');
 
   const bot = createFakeBot();
 
@@ -533,7 +538,7 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
     (c) => c.method === 'sendMessage' && Number(c.payload.chat_id) === 1001,
   );
   const approvalCards = ownerAlerts.filter((c) => /طلب موافقة المالك/.test(c.payload.text));
-  const fullCaptionMessages = ownerAlerts.filter((c) => /النص الكامل للملف/.test(c.payload.text));
+  const fullCaptionMessages = ownerAlerts.filter((c) => /<pre>/.test(c.payload.text));
   assert.equal(approvalCards.length, 2);
   assert.equal(fullCaptionMessages.length, 2);
   assert.match(approvalCards[0].payload.text, /Year_3_Pharmacology_Lecture_1_Autonomic\.pdf/);
@@ -789,8 +794,13 @@ test('6. Retry Engine recovers failed processing jobs', async () => {
   const bot = createFakeBot();
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
-  const physio = await addFolder(db, y1, 'علم وظائف الأعضاء (Physiology)', 'subject');
-  const lectures = await addFolder(db, physio, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const physio = await addFolder(db, sem1, 'علم وظائف الأعضاء (Physiology)', 'subject');
+  const physioTheory = await addFolder(db, physio, 'النظري', 'theory');
+  const physioPractical = await addFolder(db, physio, 'العملي', 'practical');
+  const physioDoctor = await addFolder(db, physioTheory, 'د. أحمد الحكيمي', 'doctor');
+  await addFolder(db, physioPractical, 'د. أحمد الحكيمي', 'doctor');
+  const lectures = await addFolder(db, physioDoctor, 'محاضرات', 'document');
 
   // Insert a simulated failed job
   await run(
@@ -798,7 +808,7 @@ test('6. Retry Engine recovers failed processing jobs', async () => {
     `INSERT INTO ingestion_jobs (
       college_id, batch_id, sequence_no, source_chat_id, file_id, file_unique_id,
       content_hash, original_filename, detected_type, caption, status, attempts, error_message
-    ) VALUES ('default', 'b_fail_1', 1, '-100111', 'file_physio_retry', 'uid_physio_retry', 'hash_retry_1', 'Year_1_Physiology_Lecture_1.pdf', 'pdf', 'السنة الأولى فسيولوجي محاضرات', 'failed', 1, 'temporary_ai_timeout')`,
+    ) VALUES ('default', 'b_fail_1', 1, '-100111', 'file_physio_retry', 'uid_physio_retry', 'hash_retry_1', 'Year_1_Physiology_Lecture_1.pdf', 'pdf', 'السنة الأولى الفصل الأول فسيولوجي النظري دكتور المادة: د. أحمد الحكيمي محاضرات', 'failed', 1, 'temporary_ai_timeout')`,
   );
 
   const retryRes = await retryFailedIngestionJobs(db, bot, env, { ownerId: 1001 });
