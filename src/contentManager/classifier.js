@@ -1236,7 +1236,7 @@ export async function classifyAcademicResource({
   const matchedHasTeachingMode = matchedChain.some((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasPresenter = matchedChain.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'slides', 'transcripts', 'links', 'general'].includes(String(node.nodeType || '').toLowerCase()));
-  const matchedPresenterNodes = matchedChain.filter((node) => ['doctor', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
+  const matchedPresenterNodes = matchedChain.filter((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
   const yearChildren = matchedYearNode
     ? tree.nodes.filter((node) => Number(node.parentId) === Number(matchedYearNode.id) && String(node.nodeType || '').toLowerCase() === 'term')
     : [];
