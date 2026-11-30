@@ -732,6 +732,10 @@ async function classifyWithAiProviders(
     'إذا دل الاسم أو المؤلف أو الناشر أو المنصة أو سياق الإرسال على أنه مرجع خارجي/عالمي، فاختر القسم الموجود الذي يعبر عن المراجع العالمية أو المراجع الخارجية، إن كان موجوداً.',
     'لا تفترض أسماء أقسام ثابتة ولا تفرض تصنيفاً مسبقاً؛ استخدم أسماء الأقسام ومساراتها الفعلية كما تظهر في الشجرة، واختر أدق قسم فرعي مناسب.',
     'قيّم المسار كاملاً من المستوى والترم والبلوك والمادة إلى القسم النهائي، ولا تختر قسماً لمجرد تطابق كلمة عامة إذا كان هناك قسم أدق وأكثر دلالة.',
+    'الهيكل الأكاديمي المعتمد: المستوى الدراسي يحتوي ترمين؛ الترم يحتوي بلوكات و/أو مواد طولية؛ كل بلوك يضم مواد متعددة (مثل التشريح والأنسجة والفسيولوجيا والمرضيات والفارما والباطنة وطب المجتمع والكيمياء الحيوية والميكروبيولوجي وغيرها)، والمادة الطولية يمكن أن توجد مباشرة تحت الترم دون بلوك.'
+    + ' كل مادة لها فرعان أساسيان: النظري والعملي. داخل كل فرع مجلد مستقل للدكتور/المدرس أو لمقدم الشروحات عند اختلافه، وداخل هذا المجلد تصنف الموارد إلى فيديوهات وتسجيلات صوتية وتفريغات وكتب ومراجع وسلايدات وملخصات ونماذج اختبارات وأسئلة وغيرها.'
+    + ' إذا كان هناك مقدم شرح آخر أو مصدر بيانات مستقل، أنشئ مجلداً باسم مقدم الشروحات أو المصدر داخل فرع النظري/العملي، ولا تخلطه بمجلد دكتور المادة. إذا كان نوع البيانات أو اسم مقدمها جديداً، اقترح اسماً واضحاً ولا تفرض قائمة مغلقة لأنواع الموارد.'
+    + ' لا تعتبر المادة مكتملة التصنيف إذا لم تحدد النظري/العملي واسم الدكتور/مقدم الشروحات. إذا غابت معلومة، أوقف الإدراج واطلب من المالك استكمالها بدلاً من التخمين.'
     'إذا كان القسم المناسب موجوداً، أرجع ID ذلك القسم الموجود فقط وثقة تعكس قوة الأدلة. لا تخترع معرفات أو مسارات موجودة بالفعل تحت اسم مختلف.',
     'إذا لم تستطع التمييز بثقة بين قسمين، أو لم تجد وجهة مناسبة، أرجع matchedFolderId: null وثقة منخفضة مع توضيح سبب الالتباس واقتراح المسار للمراجعة.',
     'ابحث أولاً عن أقرب عقدة موجودة وذات صلة في أي مستوى من الشجرة، ولا تشترط أن تكون المادة أو القسم النهائي موجوداً. استعمل أقرب أب صحيح ثم اقترح فقط العقد الناقصة تحته.',
@@ -769,6 +773,7 @@ async function classifyWithAiProviders(
       subject: 'string or null',
       section: 'string or null',
       instructorName: 'verified lecturer/doctor name or null',
+      contentProviderName: 'verified other explanation provider/source name or null',
       teachingMode: 'theory|practical|null',
       closestParentId: 'ID of the nearest relevant existing hierarchy node, or 0',
       proposedSegments: [{ name: 'only one missing folder name', nodeType: 'year|term|block|subject|theory|practical|doctor|document|summaries|mcq|books|audio|video|photo|general' }],
@@ -929,29 +934,45 @@ function normalizeProposedSegment(segment) {
  */
 export function buildProposedHierarchySegments(tree, closestParentId, facets, aiResult = null) {
   const parentNode = closestParentId ? tree.byId.get(Number(closestParentId)) : null;
-  const existingNames = new Set((parentNode?.chain || []).map((c) => normalizeAcademicToken(c.name)));
-  if (Array.isArray(aiResult?.proposedSegments) && aiResult.proposedSegments.length > 0) {
-    const valid = aiResult.proposedSegments
-      .map(normalizeProposedSegment)
-      .filter(Boolean)
-      .filter((s) => !existingNames.has(normalizeAcademicToken(s.name)));
-    if (valid.length > 0) return valid;
-  }
+  const ancestors = parentNode?.chain || [];
+  const existingNames = new Set(ancestors.map((node) => normalizeAcademicToken(node.name)));
+  const existingTypes = new Set(ancestors.map((node) => String(node.nodeType || '').toLowerCase()));
+  const has = (nodeType, name) =>
+    existingTypes.has(String(nodeType).toLowerCase()) ||
+    (name && existingNames.has(normalizeAcademicToken(name)));
 
+  // Canonical MEDBOT academic hierarchy:
+  // year -> term -> optional block -> subject -> theory/practical
+  // -> doctor/content provider -> resource category.
   const desired = [
     facets.level ? { name: facets.level, nodeType: 'year' } : null,
     facets.term ? { name: facets.term, nodeType: 'term' } : null,
     facets.block ? { name: facets.block, nodeType: 'block' } : null,
     facets.subject ? { name: facets.subject, nodeType: 'subject' } : null,
-    facets.teachingMode ? { name: facets.teachingMode === 'practical' ? 'العملي' : 'النظري', nodeType: facets.teachingMode } : null,
-    facets.instructorName ? { name: facets.instructorName, nodeType: 'doctor' } : null,
+    facets.teachingMode
+      ? { name: facets.teachingMode === 'practical' ? 'العملي' : 'النظري', nodeType: facets.teachingMode }
+      : null,
+    facets.instructorName
+      ? { name: normalizeInstructorName(facets.instructorName) || facets.instructorName, nodeType: 'doctor' }
+      : facets.contentProviderName
+        ? { name: `مقدم الشروحات - ${facets.contentProviderName}`, nodeType: 'content_provider' }
+        : null,
     facets.section ? { name: facets.section, nodeType: facets.sectionNodeType || 'document' } : null,
   ].filter(Boolean);
 
-  const missing = desired.filter((d) => !existingNames.has(normalizeAcademicToken(d.name)));
-  if (missing.length > 0) return missing;
+  const aiExtras = Array.isArray(aiResult?.proposedSegments)
+    ? aiResult.proposedSegments.map(normalizeProposedSegment).filter(Boolean)
+    : [];
+  for (const extra of aiExtras) {
+    const duplicate = desired.some((item) =>
+      normalizeAcademicToken(item.name) === normalizeAcademicToken(extra.name)
+    );
+    if (!duplicate && !['year', 'term', 'block', 'subject', 'theory', 'practical', 'doctor'].includes(extra.nodeType)) {
+      desired.splice(Math.max(0, desired.length - (facets.section ? 1 : 0)), 0, extra);
+    }
+  }
 
-  return [];
+  return desired.filter((item) => !has(item.nodeType, item.name));
 }
 
 /**
@@ -1119,6 +1140,7 @@ export async function classifyAcademicResource({
     } : null,
     section: aiResult?.section || facets.section || null,
     instructorName: extractInstructorName(metadataCorpus) || normalizeInstructorName(aiResult?.instructorName),
+    contentProviderName: aiResult?.contentProviderName ? String(aiResult.contentProviderName).trim().slice(0, 100) : null,
     teachingMode: normalizeTeachingMode(aiResult?.teachingMode || metadataCorpus),
     sectionNodeType: facets.sectionNodeType || toStorageFileType(descriptor.detectedType),
     inspectedContent: Boolean(inspectedContentExcerpt),
@@ -1172,7 +1194,14 @@ export async function classifyAcademicResource({
     classificationSource = 'media_destination_safety_review';
   }
 
-  if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD) {
+  const matchedChain = matchedNode?.chain || [];
+  const matchedHasSubject = matchedChain.some((node) => String(node.nodeType || '').toLowerCase() === 'subject');
+  const matchedHasTeachingMode = matchedChain.some((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
+  const matchedHasPresenter = matchedChain.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
+  const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'general'].includes(String(node.nodeType || '').toLowerCase()));
+  const completeAcademicPath = matchedHasSubject && matchedHasTeachingMode && matchedHasPresenter && matchedHasResourceCategory;
+
+  if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD && completeAcademicPath) {
     return {
       status: 'matched',
       matchedFolderId: matchedNode.id,
@@ -1197,7 +1226,9 @@ export async function classifyAcademicResource({
   const parentHasSubject = Boolean(parentSubjectNode);
   if (!mergedFacets.subject && parentSubjectNode?.name) mergedFacets.subject = parentSubjectNode.name;
   const hasSubjectContext = Boolean(mergedFacets.subject || parentHasSubject);
-  const proposedSegments = subjectConflict || !hasSubjectContext
+  const hasTeachingMode = Boolean(mergedFacets.teachingMode || parentNode?.chain?.some((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase())));
+  const hasPresenter = Boolean(mergedFacets.instructorName || mergedFacets.contentProviderName || parentNode?.chain?.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase())));
+  const proposedSegments = subjectConflict || !hasSubjectContext || !hasTeachingMode || !hasPresenter
     ? []
     : buildProposedHierarchySegments(tree, closestParentId, mergedFacets, aiResult);
   const parentPathSegments = String(parentNode?.fullPath || '')
@@ -1214,6 +1245,10 @@ export async function classifyAcademicResource({
     ? `تعارضت المادة المحددة صراحةً (${explicitSubject.canonical}) مع المادة المذكورة في المسار (${pathSubject.canonical}). أُوقف الإدراج والإنشاء التلقائيان حتى يختار المالك القسم الصحيح.`
     : !hasSubjectContext
       ? 'لم يتمكن النموذج من تحديد المادة أو الوصول إلى مجلد مادة مؤكد. أدخل اسم المادة أولاً أو اختر وجهة موجودة؛ لن يتم إنشاء مسار تخميني.'
+      : !hasTeachingMode
+        ? 'لم يتم تحديد ما إذا كان المحتوى نظرياً أم عملياً. اختر أحد الفرعين قبل إنشاء المسار أو إدراج الملف.'
+      : !hasPresenter
+        ? 'لم يتم تحديد دكتور المادة أو مقدم الشروحات. أدخل الاسم أو اختر مصدراً واضحاً قبل إنشاء المسار أو إدراج الملف.'
       : !tree.nodes.length
         ? 'قاعدة البيانات لا تحتوي على أي أقسام أكاديمية مسجلة بعد؛ يتطلب موافقة المالك لإنشاء المسار.'
       : aiResult?.reason ||
@@ -1233,7 +1268,7 @@ export async function classifyAcademicResource({
     proposedSegments,
     proposedPathDisplay,
     requiresManualRouting: subjectConflict,
-    requiresManualInput: !hasSubjectContext || subjectConflict,
+    requiresManualInput: !hasSubjectContext || !hasTeachingMode || !hasPresenter || subjectConflict,
     reason,
   };
 }
