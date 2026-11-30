@@ -298,7 +298,7 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
   }
   const row = await get(
     db,
-    `SELECT j.id, j.batch_id, j.original_filename, j.detected_type, j.clean_title, j.caption,
+`SELECT j.id, j.batch_id, j.original_filename, j.detected_type, j.clean_title, j.caption, j.extracted_metadata,
             p.proposed_path_display, p.reason
      FROM ingestion_jobs j
      LEFT JOIN structure_proposals p ON p.job_id = j.id
@@ -311,13 +311,26 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
       reply_markup: kb([[btn('⬅️ طلبات الموافقة', 'cm_approvals')]]),
     };
   }
-  const [id, , origName, dtype, cleanTitle, caption, propPath, reason] = row;
+  const [id, , origName, dtype, cleanTitle, caption, rawMeta, propPath, reason] = row;
+  let meta = {};
+  try { meta = rawMeta ? JSON.parse(rawMeta) : {}; } catch { meta = {}; }
+  const canCreate = Boolean(
+    meta.level && meta.term && meta.subject &&
+    ['theory', 'practical'].includes(String(meta.teachingMode || '').toLowerCase()) &&
+    (meta.instructorName || meta.contentProviderName) && meta.section
+  );
   const text = [
     `🔔 <b>تفاصيل طلب الموافقة (#${id})</b>`,
     '━━━━━━━━━━━━━━━━━━',
     `📎 <b>الملف الأصلي:</b> <code>${esc(origName)}</code>`,
     `📄 <b>العنوان المقترح:</b> <b>${esc(cleanTitle)}</b>`,
     `🗂 <b>النوع المكتشف:</b> <code>${esc(dtype)}</code>`,
+    `🎓 <b>المستوى:</b> ${esc(meta.level || 'غير محدد')}`,
+    `📅 <b>الترم:</b> ${esc(meta.term || 'غير محدد')}`,
+    `📚 <b>المادة:</b> ${esc(meta.subject || 'غير محددة')}`,
+    `📖 <b>القسم:</b> ${esc(meta.teachingMode === 'practical' ? 'العملي' : meta.teachingMode === 'theory' ? 'النظري' : 'غير محدد')}`,
+    `👨‍🏫 <b>المقدم:</b> ${esc(meta.instructorName || meta.contentProviderName || 'غير محدد')}`,
+    `📂 <b>فئة المحتوى:</b> ${esc(meta.section || 'غير محددة')}`,
     caption ? '📝 <b>الوصف الكامل:</b> أُرسل النص الأصلي كاملاً في رسالة مستقلة مرتبطة بهذا الطلب.' : '',
     `🧭 <b>المسار المقترح:</b> <code>${esc(propPath)}</code>`,
     `⚠️ <b>السبب:</b> ${esc(reason)}`,
@@ -328,8 +341,10 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
   return {
     text,
     reply_markup: kb([
-      [btn('✅ اعتماد إنشاء المسار وإدراج الملف', `cm_app_create:${id}`)],
-      [btn('📦 اعتماد المسار وإدراج كل ملفات الدفعة', `cm_app_batch_create:${id}`)],
+      ...(canCreate ? [
+        [btn('✅ اعتماد إنشاء المسار وإدراج الملف', `cm_app_create:${id}`)],
+        [btn('📦 اعتماد المسار وإدراج كل ملفات الدفعة', `cm_app_batch_create:${id}`)],
+      ] : []),
       [btn('🧭 استكمال المعلومات وتعديل الأسماء', `cm_app_edit:${id}`)],
       ...(caption ? [[btn('📝 عرض النص الأصلي كاملاً', `cm_app_caption:${id}`)]] : []),
       [btn('📂 اختيار قسم موجود يدوياً', `cm_app_pick:${id}:0`)],
