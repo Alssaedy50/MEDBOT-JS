@@ -1539,7 +1539,7 @@ export async function executeOwnerApprovalDecision(
     );
 
   const hasCompleteAcademicFolderPath = async (folderId) => {
-    const rows = await all(
+    const chain = await all(
       db,
       `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
          SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
@@ -1547,16 +1547,32 @@ export async function executeOwnerApprovalDecision(
          SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
          FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
        )
-       SELECT node_type FROM folder_chain`,
+       SELECT id, parent_id, name, node_type FROM folder_chain`,
       [Number(folderId)],
     ).catch(() => []);
-    const types = new Set(rows.map((row) => String(row?.[0] || '').toLowerCase()));
-    return types.has('year') &&
-      types.has('term') &&
-      types.has('subject') &&
-      (types.has('theory') || types.has('practical')) &&
-      (types.has('doctor') || types.has('instructor') || types.has('teacher') || types.has('content_provider')) &&
-      ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].some((type) => types.has(type));
+    const types = new Set(chain.map((row) => String(row?.[3] || '').toLowerCase()));
+    const year = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'year');
+    const subject = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'subject');
+    const presenters = chain.filter((row) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(row?.[3] || '').toLowerCase()));
+    if (!year || !subject || !presenters.length || !types.has('term')) return false;
+
+    const terms = await all(db, 'SELECT id FROM folders WHERE parent_id = ? AND node_type = ?', [Number(year[0]), 'term']).catch(() => []);
+    const modes = await all(db, 'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)', [Number(subject[0]), 'theory', 'practical']).catch(() => []);
+    if (terms.length < 2 || !modes.some((row) => row[1] === 'theory') || !modes.some((row) => row[1] === 'practical')) return false;
+
+    const allPresentersExist = presenters.every((presenter) =>
+      modes.every((mode) =>
+        chain.length > 0 && all(
+          db,
+          'SELECT id FROM folders WHERE parent_id = ? AND node_type = ? AND name = ? LIMIT 1',
+          [Number(mode[0]), String(presenter[3]), String(presenter[2])],
+        ).then((rows) => rows.length > 0).catch(() => false)
+      )
+    );
+    return Boolean(
+      allPresentersExist &&
+      ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].some((type) => types.has(type))
+    );
   };
 
   if (action === 'postpone') {
