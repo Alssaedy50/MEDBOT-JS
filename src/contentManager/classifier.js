@@ -944,6 +944,7 @@ function normalizeProposedSegment(segment) {
   }
   if (nodeType === 'theory') return { name: 'النظري', nodeType: 'theory' };
   if (nodeType === 'practical') return { name: 'العملي', nodeType: 'practical' };
+  if (nodeType === 'content_provider') return { name: `مقدم الشروحات - ${normalizeContentProviderName(rawName) || rawName}`, nodeType: 'content_provider' };
   const knownGroup = Object.values(BILINGUAL_ACADEMIC_LEXICON).flat();
   const matched = knownGroup.find((entry) =>
     entry.nodeType === nodeType &&
