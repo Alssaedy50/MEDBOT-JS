@@ -732,6 +732,10 @@ export async function ingestTelegramAcademicMessage({
   }
 
   const descriptor = extractTelegramResourceDescriptor(message);
+  if (descriptor) {
+    descriptor.forwardChatTitle = String(forwardChat?.title || forwardChat?.username || '').trim();
+    descriptor.text = String(message.text || descriptor.text || '').trim();
+  }
   if (!descriptor) {
     const updateFields = Object.keys(message).filter((key) =>
       ['document', 'photo', 'video', 'video_note', 'animation', 'audio', 'voice', 'sticker', 'text', 'caption'].includes(key)
