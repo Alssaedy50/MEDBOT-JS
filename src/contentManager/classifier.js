@@ -438,7 +438,9 @@ export function extractBilingualAcademicFacets(combinedText, detectedType = 'doc
       sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'video');
     } else if (detectedType === 'photo') {
       sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'photo');
-    } else if (detectedType === 'powerpoint' || detectedType === 'pdf' || detectedType === 'word') {
+    } else if (detectedType === 'powerpoint') {
+      sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'slides');
+    } else if (detectedType === 'pdf' || detectedType === 'word') {
       sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.canonical === 'محاضرات');
     }
   }
