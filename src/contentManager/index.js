@@ -474,9 +474,24 @@ async function saveProposalEdit(db, jobId, field, value) {
     const index = Number(field.split(':')[1]);
     if (!Number.isInteger(index) || index < 0 || index >= segments.length) return { ok: false, message: 'هذا القسم لم يعد موجوداً في المسار المقترح.' };
     const segment = segments[index];
-    segment.name = String(segment.nodeType).toLowerCase() === 'doctor'
-      ? normalizeInstructorName(cleanValue) || cleanValue
-      : cleanValue;
+    const nodeType = String(segment.nodeType || '').toLowerCase();
+    if (nodeType === 'subject') meta.subject = cleanValue;
+    else if (nodeType === 'year') meta.level = cleanValue;
+    else if (nodeType === 'term') meta.term = cleanValue;
+    else if (nodeType === 'block') meta.block = cleanValue;
+    else if (nodeType === 'theory' || nodeType === 'practical') {
+      meta.teachingMode = nodeType;
+      segment.name = nodeType === 'practical' ? 'العملي' : 'النظري';
+    } else if (nodeType === 'doctor') {
+      meta.instructorName = normalizeInstructorName(cleanValue) || cleanValue;
+    } else if (nodeType === 'content_provider') {
+      meta.contentProviderName = cleanValue.replace(/^مقدم\s*الشروحات\s*[-:：]?\s*/i, '').trim();
+    } else if (['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','summaries','mcq','books','slides','transcripts','links'].includes(nodeType)) {
+      meta.section = cleanValue;
+      meta.sectionNodeType = nodeType;
+    } else {
+      segment.name = cleanValue;
+    }
   } else {
     return { ok: false, message: 'حقل التعديل غير معروف.' };
   }
