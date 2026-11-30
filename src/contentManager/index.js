@@ -399,6 +399,20 @@ async function reconcileProposalSegments(db, parentId, meta, detectedType, exist
   });
 }
 
+function canonicalAcademicFacet(value, group) {
+  const raw = String(value || '').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const token = normalizeAcademicToken(raw);
+  const entries = BILINGUAL_ACADEMIC_LEXICON[group] || [];
+  const matched = entries.find((entry) =>
+    [entry.canonical, ...(entry.terms || [])].some((candidate) => {
+      const candidateToken = normalizeAcademicToken(candidate);
+      return candidateToken === token ||
+        (token.length >= 4 && (token.includes(candidateToken) || candidateToken.includes(token)));
+    })
+  );
+  return matched ? { name: matched.canonical, nodeType: matched.nodeType } : { name: raw, nodeType: null };
+}
+
 async function saveProposalEdit(db, jobId, field, value) {
   const row = await loadProposalEditDraft(db, jobId);
   if (!row) return { ok: false, message: 'لم أجد طلب الإدراج المرتبط بهذه الجلسة.' };
@@ -411,16 +425,23 @@ async function saveProposalEdit(db, jobId, field, value) {
   if (!cleanValue) return { ok: false, message: 'الاسم فارغ. أرسل اسماً صحيحاً.' };
 
   if (field === 'level') {
-    meta.level = cleanValue;
+    const normalizedLevel = canonicalAcademicFacet(cleanValue, 'levels').name;
+    meta.level = normalizedLevel === cleanValue && /(?:^|\\s)(?:1|first|one)(?:$|\\s)/i.test(cleanValue) ? 'السنة الأولى'
+      : normalizedLevel === cleanValue && /(?:^|\\s)(?:2|second|two)(?:$|\\s)/i.test(cleanValue) ? 'السنة الثانية'
+      : normalizedLevel === cleanValue && /(?:^|\\s)(?:3|third|three)(?:$|\\s)/i.test(cleanValue) ? 'السنة الثالثة'
+      : normalizedLevel === cleanValue && /(?:^|\\s)(?:4|fourth|four)(?:$|\\s)/i.test(cleanValue) ? 'السنة الرابعة'
+      : normalizedLevel === cleanValue && /(?:^|\\s)(?:5|fifth|five)(?:$|\\s)/i.test(cleanValue) ? 'السنة الخامسة'
+      : normalizedLevel === cleanValue && /(?:^|\\s)(?:6|sixth|six)(?:$|\\s)/i.test(cleanValue) ? 'السنة السادسة'
+      : normalizedLevel;
   } else if (field === 'block') {
-    meta.block = cleanValue;
+    meta.block = canonicalAcademicFacet(cleanValue, 'blocks').name;
   } else if (field === 'term') {
     const normalizedTerm = /(?:الثاني|second|2)/i.test(cleanValue) ? 'الفصل الثاني' : /(?:الأول|اول|first|1)/i.test(cleanValue) ? 'الفصل الأول' : cleanValue;
-    meta.term = normalizedTerm;
+    meta.term = canonicalAcademicFacet(normalizedTerm, 'terms').name;
   } else if (field === 'title') {
     await run(db, 'UPDATE ingestion_jobs SET clean_title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [cleanValue, Number(jobId)]);
   } else if (field === 'subject') {
-    meta.subject = cleanValue;
+    meta.subject = canonicalAcademicFacet(cleanValue, 'subjects').name;
     meta.subjectConflict = null;
     const existing = segments.find((segment) => segment.nodeType === 'subject');
     if (existing) existing.name = cleanValue;
@@ -474,8 +495,10 @@ async function saveProposalEdit(db, jobId, field, value) {
       segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name, nodeType: 'content_provider' });
     }
   } else if (field === 'section') {
-    meta.section = cleanValue;
-    const nodeType = String(meta.sectionNodeType || detectedType || 'document');
+    const canonicalSection = canonicalAcademicFacet(cleanValue, 'sections');
+    meta.section = canonicalSection.name;
+    const nodeType = String(canonicalSection.nodeType || meta.sectionNodeType || detectedType || 'document');
+    meta.sectionNodeType = nodeType;
     const existing = segments.find((segment) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'general'].includes(String(segment.nodeType || '').toLowerCase()));
     if (existing) {
       existing.name = cleanValue;
