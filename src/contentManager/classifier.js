@@ -909,12 +909,22 @@ function extractInstructorName(text) {
   return null;
 }
 
+function normalizeContentProviderName(value) {
+  return String(value || '')
+    .replace(/[_]+/g, ' ')
+    .replace(/^#+/, '')
+    .replace(/^مقدم\s*الشروحات\s*[-:：]?\s*/i, '')
+    .replace(/^مقدم\s*الشرح\s*[-:：]?\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100) || null;
+}
+
 function extractContentProviderName(text) {
   const source = String(text || '');
   const match = source.match(/(?:مقدم\s*الشروحات|مقدم\s*الشرح|مصدر\s*المحتوى|جهة\s*المحتوى|content\s*provider|source\s*name)\s*[:：-]\s*([^\r\n]+)/iu);
   if (!match?.[1]) return null;
-  const value = match[1].replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return value && value.length <= 100 ? value : null;
+  return normalizeContentProviderName(match[1]);
 }
 
 function normalizeTeachingMode(value) {
@@ -1157,7 +1167,7 @@ export async function classifyAcademicResource({
     } : null,
     section: aiResult?.section || facets.section || null,
     instructorName: extractInstructorName(metadataCorpus) || normalizeInstructorName(aiResult?.instructorName),
-    contentProviderName: extractContentProviderName(metadataCorpus) || (aiResult?.contentProviderName ? String(aiResult.contentProviderName).trim().slice(0, 100) : null),
+    contentProviderName: extractContentProviderName(metadataCorpus) || (aiResult?.contentProviderName ? normalizeContentProviderName(aiResult.contentProviderName) : null),
     teachingMode: normalizeTeachingMode(aiResult?.teachingMode || metadataCorpus),
     sectionNodeType: facets.sectionNodeType || toStorageFileType(descriptor.detectedType),
     inspectedContent: Boolean(inspectedContentExcerpt),
