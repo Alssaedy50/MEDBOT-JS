@@ -869,7 +869,7 @@ export function normalizeInstructorName(value) {
     .trim();
   if (!clean) return null;
   for (let i = 0; i < 4; i++) {
-    const next = clean.replace(/^(?:(?:الدكتور|الدكتورة|دكتور|دكتورة|doctor|dr\.?|professor|prof\.?|د\.?)\s*[.:：-]?\s*)/i, '').trim();
+    const next = clean.replace(/^(?:(?:الدكتور|الدكتورة|دكتور|دكتورة|doctor|dr\.?|professor|prof\.?)\s+|د\.\s*|د\s+)/i, '').trim();
     if (next === clean) break;
     clean = next;
   }
@@ -890,7 +890,7 @@ function extractInstructorName(text) {
   }
   // Require a delimiter after a generic title; never parse "دكتور المادة" as a name.
   for (const line of source.split(/\r?\n/)) {
-    const match = line.match(/^\s*(?:دكتور|دكتورة|د\.?|Dr\.?|Doctor)\s*[:：-]\s*(.+)$/iu);
+    const match = line.match(/^\s*(?:(?:دكتور|دكتورة|Dr\.?|Doctor)\s*[:：-]\s*|د\.\s*|د\s+)(.+)$/iu);
     if (match?.[1]) {
       const normalized = normalizeInstructorName(match[1]);
       if (normalized) return normalized;
