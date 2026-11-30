@@ -339,6 +339,60 @@ async function buildProposalPathDisplay(db, parentId, segments) {
   return [...parentNames, ...segmentNames].join(' / ') || 'يلزم تحديد الوجهة';
 }
 
+async function reconcileProposalSegments(db, parentId, meta, detectedType, existingSegments = []) {
+  const ancestorRows = Number(parentId) > 0
+    ? await all(
+        db,
+        `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
+           SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
+           UNION ALL
+           SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
+           FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
+         )
+         SELECT name, node_type FROM folder_chain`,
+        [Number(parentId)],
+      ).catch(() => [])
+    : [];
+  const ancestorNames = new Set(ancestorRows.map((row) => String(row?.[0] || '').trim().toLowerCase()));
+  const ancestorTypes = new Set(ancestorRows.map((row) => String(row?.[1] || '').trim().toLowerCase()));
+  const existing = Array.isArray(existingSegments) ? existingSegments : [];
+  const categoryTypes = ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','summaries','mcq','books','slides','transcripts','links'];
+  const desired = [
+    meta.level ? { name: meta.level, nodeType: 'year' } : null,
+    meta.term ? { name: meta.term, nodeType: 'term' } : null,
+    meta.block ? { name: meta.block, nodeType: 'block' } : null,
+    meta.subject ? { name: meta.subject, nodeType: 'subject' } : null,
+    meta.teachingMode ? { name: meta.teachingMode === 'practical' ? 'العملي' : 'النظري', nodeType: meta.teachingMode } : null,
+    meta.instructorName ? { name: normalizeInstructorName(meta.instructorName) || meta.instructorName, nodeType: 'doctor' } : null,
+    meta.contentProviderName ? { name: `مقدم الشروحات - ${meta.contentProviderName}`, nodeType: 'content_provider' } : null,
+  ].filter(Boolean);
+
+  // Keep AI-proposed custom academic groupings, but never let them replace the canonical spine.
+  for (const segment of existing) {
+    const nodeType = String(segment?.nodeType || 'general').toLowerCase();
+    if (categoryTypes.includes(nodeType) || ['year','term','block','subject','theory','practical','doctor','content_provider'].includes(nodeType)) continue;
+    if (!desired.some((item) => String(item.name).trim().toLowerCase() === String(segment?.name || '').trim().toLowerCase())) {
+      desired.push({ name: String(segment.name || '').trim(), nodeType });
+    }
+  }
+
+  const section = meta.section
+    ? { name: String(meta.section).trim(), nodeType: String(meta.sectionNodeType || detectedType || 'document').toLowerCase() }
+    : existing.find((segment) => categoryTypes.includes(String(segment?.nodeType || '').toLowerCase()));
+  if (section?.name) desired.push({ name: section.name, nodeType: section.nodeType || 'document' });
+
+  const seenTypes = new Set(ancestorTypes);
+  const seenNames = new Set(ancestorNames);
+  return desired.filter((segment) => {
+    const type = String(segment.nodeType || '').toLowerCase();
+    const name = String(segment.name || '').trim();
+    if (!name || seenTypes.has(type) || seenNames.has(name.toLowerCase())) return false;
+    seenTypes.add(type);
+    seenNames.add(name.toLowerCase());
+    return true;
+  });
+}
+
 async function saveProposalEdit(db, jobId, field, value) {
   const row = await loadProposalEditDraft(db, jobId);
   if (!row) return { ok: false, message: 'لم أجد طلب الإدراج المرتبط بهذه الجلسة.' };
@@ -346,7 +400,7 @@ async function saveProposalEdit(db, jobId, field, value) {
   const meta = (() => { try { return JSON.parse(row[3] || '{}'); } catch { return {}; } })();
   const proposalId = Number(row[4] || 0);
   const parentId = Number(row[5] || 0);
-  const segments = parseProposalSegments(row[6]);
+  let segments = parseProposalSegments(row[6]);
   const cleanValue = String(value || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   if (!cleanValue) return { ok: false, message: 'الاسم فارغ. أرسل اسماً صحيحاً.' };
 
@@ -427,6 +481,7 @@ async function saveProposalEdit(db, jobId, field, value) {
     return { ok: false, message: 'حقل التعديل غير معروف.' };
   }
 
+  segments = await reconcileProposalSegments(db, parentId, meta, detectedType, segments);
   const pathDisplay = await buildProposalPathDisplay(db, parentId, segments);
   await run(
     db,
@@ -551,6 +606,10 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
       const subjectIndex = segments.findIndex((segment) => String(segment.nodeType || '').toLowerCase() === 'subject');
       segments.splice(subjectIndex >= 0 ? subjectIndex + 1 : 0, 0, modeSegment);
     }
+    const reconciledSegments = await reconcileProposalSegments(db, Number(row[5] || 0), meta, type, segments);
+    segments.splice(0, segments.length, ...reconciledSegments);
+    const reconciledSegments = await reconcileProposalSegments(db, Number(row[5] || 0), meta, String(row[2] || 'doc'), segments);
+    segments.splice(0, segments.length, ...reconciledSegments);
     const pathDisplay = await buildProposalPathDisplay(db, Number(row[5] || 0), segments);
     await run(db, 'UPDATE ingestion_jobs SET extracted_metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [JSON.stringify(meta), jobId]);
     if (Number(row[4] || 0)) await run(db, 'UPDATE structure_proposals SET proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ? WHERE id = ?', [JSON.stringify(segments), pathDisplay, JSON.stringify(meta), Number(row[4])]);
