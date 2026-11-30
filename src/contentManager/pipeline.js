@@ -32,6 +32,7 @@ import {
 import {
   buildMissingSegmentsFromParent,
   inferFolderSemanticRole,
+  isGlobalReferenceResource,
   isMediaCompatibleWithFolder,
   resolveAcademicHierarchyFromTree,
 } from './taxonomy.js';
@@ -1610,15 +1611,20 @@ export async function executeOwnerApprovalDecision(
     [Number(id), collegeId],
   );
 
-  const hasCompleteAcademicMetadata = (meta) =>
-    Boolean(
+  const hasCompleteAcademicMetadata = (meta) => {
+    const isGlobalBooks =
+      isGlobalReferenceResource(meta?.section || '', meta) &&
+      String(meta?.sectionNodeType || '').toLowerCase() === 'books';
+    return Boolean(
       meta?.level &&
       meta?.term &&
       meta?.subject &&
-      ['theory', 'practical'].includes(String(meta?.teachingMode || '').toLowerCase()) &&
-      (meta?.instructorName || meta?.contentProviderName) &&
+      (isGlobalBooks ||
+        (['theory', 'practical'].includes(String(meta?.teachingMode || '').toLowerCase()) &&
+          (meta?.instructorName || meta?.contentProviderName))) &&
       meta?.section,
     );
+  };
 
   const hasCompleteAcademicFolderPath = async (folderId) => {
     const chain = await all(
@@ -1632,7 +1638,7 @@ export async function executeOwnerApprovalDecision(
        SELECT id, parent_id, name, node_type, keywords FROM folder_chain ORDER BY depth DESC`,
       [Number(folderId)],
     ).catch(() => []);
-    if (!chain.length) return false;
+    if (!chain.length) return { ok: false, reason: '⚠️ القسم المختار غير موجود.' };
     const roles = new Set(
       chain.map((row) =>
         inferFolderSemanticRole({ id: row[0], parentId: row[1], name: row[2], nodeType: row[3], keywords: row[4] }),
@@ -1640,13 +1646,24 @@ export async function executeOwnerApprovalDecision(
     );
     const leafRow = chain[chain.length - 1];
     const leafNode = { id: leafRow[0], parentId: leafRow[1], name: leafRow[2], nodeType: leafRow[3], keywords: leafRow[4] };
-    if (!isMediaCompatibleWithFolder(detectedType, leafNode)) return false;
-
+    const leafRole = inferFolderSemanticRole(leafNode);
+    if (!isMediaCompatibleWithFolder(detectedType, leafNode)) {
+      return { ok: false, reason: `⚠️ نوع الملف (${detectedType}) لا يتناسب مع القسم المختار (${leafNode.name}). اختر قسماً مناسباً.` };
+    }
+    if (['year', 'term', 'block'].includes(leafRole)) {
+      return { ok: false, reason: '⚠️ هذا المجلد يمثل مستوىً أو بلوكاً تجميعياً؛ استعرضه واختر المادة أو القسم الفرعي المطلوب.' };
+    }
+    const childRow = await get(db, 'SELECT COUNT(*) FROM folders WHERE parent_id = ?', [Number(folderId)]).catch(() => [0]);
+    const isLeaf = Number(childRow?.[0] ?? 0) === 0;
     const hasSubject = roles.has('subject');
-    const hasMode = roles.has('theory') || roles.has('practical');
-    const hasPresenter = roles.has('doctor') || roles.has('content_provider');
-    const hasCategory = roles.has('category') || String(leafRow[3] || '').toLowerCase() === 'general';
-    return Boolean(hasSubject && hasMode && hasPresenter && hasCategory);
+    if (hasSubject && (isLeaf || roles.has('category') || roles.has('doctor') || roles.has('content_provider'))) {
+      return { ok: true };
+    }
+    if (isLeaf) return { ok: true };
+    return {
+      ok: false,
+      reason: '⚠️ هذا المجلد يحتوي أقساماً فرعية؛ استعرضه واختر القسم الفرعي النهائي المطلوب إدراج الملف فيه.',
+    };
   };
 
   if (action === 'postpone') {
@@ -1701,8 +1718,9 @@ export async function executeOwnerApprovalDecision(
     if (!folderRow) {
       return { ok: false, text: '⚠️ القسم المختار غير موجود.' };
     }
-    if (!(await hasCompleteAcademicFolderPath(fid))) {
-      return { ok: false, status: 'incomplete_destination', text: '⚠️ الوجهة المختارة لا تطابق الهيكل المعتمد. يجب أن تحتوي على المادة ← النظري/العملي ← الدكتور/مقدم الشروحات ← فئة المحتوى. اختر قسماً مكتملاً أو استكمل إنشاء المسار.' };
+    const destCheck = await hasCompleteAcademicFolderPath(fid);
+    if (!destCheck.ok) {
+      return { ok: false, status: 'incomplete_destination', text: destCheck.reason };
     }
     const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
       jobId: id,

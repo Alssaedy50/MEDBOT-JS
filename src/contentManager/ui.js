@@ -19,7 +19,7 @@ import { resolveWorkerArchiveChannelAsync } from '../telegram/workerAdmin.js';
 import { ensureContentManagerSchema, isStrictPlatformOwner } from './schema.js';
 import { normalizeChatIdentifier } from './pipeline.js';
 import { loadAuthoritativeFolderTree } from './classifier.js';
-import { resolveAcademicHierarchyFromTree } from './taxonomy.js';
+import { inferFolderSemanticRole, isGlobalReferenceResource, resolveAcademicHierarchyFromTree } from './taxonomy.js';
 
 const kb = (rows) => ({ inline_keyboard: rows });
 const btn = (text, callback_data) => ({ text, callback_data });
@@ -323,10 +323,15 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
   const isExactExisting = liveResolution.status === 'exact_match' && Boolean(liveResolution.matchedNode);
   const isAmbiguous = liveResolution.status === 'ambiguous';
 
+  const isGlobalBooks =
+    isGlobalReferenceResource(meta.section || '', meta) &&
+    String(meta.sectionNodeType || '').toLowerCase() === 'books';
   const canCreate = !isExactExisting && !isAmbiguous && Boolean(
     meta.level && meta.term && meta.subject &&
-    ['theory', 'practical'].includes(String(meta.teachingMode || '').toLowerCase()) &&
-    (meta.instructorName || meta.contentProviderName) && meta.section
+    (isGlobalBooks ||
+      (['theory', 'practical'].includes(String(meta.teachingMode || '').toLowerCase()) &&
+        (meta.instructorName || meta.contentProviderName))) &&
+    meta.section
   );
   const livePathDisplay = isExactExisting
     ? liveResolution.matchedNode.fullPath
@@ -382,22 +387,41 @@ export async function buildApprovalExistingFolderPicker(db, user, jobId, parentI
   if (!(await isStrictPlatformOwner(db, user?.id, env))) {
     return buildUnauthorizedContentManagerNotice();
   }
+  const tree = await loadAuthoritativeFolderTree(db);
   const pid = Number(parentId) || 0;
   const children = await getFolders(db, pid);
   const rows = [];
 
   if (pid > 0) {
-    const cur = await get(db, 'SELECT id, parent_id, name FROM folders WHERE id = ?', [pid]);
-    rows.push([
-      btn(`✅ إدراج الملف هنا في: ${String(cur?.[2] || pid).slice(0, 28)}`, `cm_app_route:${jobId}:${pid}`),
-    ]);
+    const cur = tree.byId.get(pid) || null;
+    const curRole = cur ? inferFolderSemanticRole(cur, tree) : 'general';
+    if (!['year', 'term', 'block'].includes(curRole) && (cur?.isLeaf || ['subject', 'category', 'doctor', 'content_provider', 'theory', 'practical'].includes(curRole))) {
+      rows.push([
+        btn(`✅ إدراج الملف هنا في: ${String(cur?.name || pid).slice(0, 28)}`, `cm_app_route:${jobId}:${pid}`),
+      ]);
+    }
+    if (cur?.parentId !== undefined) {
+      rows.push([btn('⬆️ المستوى الأعلى', `cm_app_pick:${jobId}:${Number(cur.parentId || 0)}`)]);
+    }
   }
 
   for (const [fid, fname] of children) {
-    rows.push([
-      btn(`📁 استعراض: ${String(fname).slice(0, 24)}`, `cm_app_pick:${jobId}:${fid}`),
-      btn(`📥 إدراج هنا`, `cm_app_route:${jobId}:${fid}`),
-    ]);
+    const node = tree.byId.get(Number(fid));
+    const role = node ? inferFolderSemanticRole(node, tree) : 'general';
+    const isContainer = ['year', 'term', 'block'].includes(role) || (node && !node.isLeaf && role === 'subject');
+    if (isContainer) {
+      rows.push([btn(`📁 استعراض: ${String(fname).slice(0, 32)}`, `cm_app_pick:${jobId}:${fid}`)]);
+    } else if (node?.isLeaf) {
+      rows.push([
+        btn(`📥 إدراج في: ${String(fname).slice(0, 26)}`, `cm_app_route:${jobId}:${fid}`),
+        btn(`📁`, `cm_app_pick:${jobId}:${fid}`),
+      ]);
+    } else {
+      rows.push([
+        btn(`📁 استعراض: ${String(fname).slice(0, 24)}`, `cm_app_pick:${jobId}:${fid}`),
+        btn(`📥 إدراج هنا`, `cm_app_route:${jobId}:${fid}`),
+      ]);
+    }
   }
 
   rows.push([btn('⬅️ رجوع لتفاصيل الطلب', `cm_app_view:${jobId}`)]);

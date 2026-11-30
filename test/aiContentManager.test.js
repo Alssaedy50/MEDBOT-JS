@@ -2009,6 +2009,342 @@ test('23. College isolation preserves multi-college boundaries in batch contexts
   assert.ok(failJobId > 0);
 });
 
+test('24. Live Screenshot scenario: compact existing folders under Subject reuse accurately and Owner route_existing succeeds without hierarchy error', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
 
+  // Exact structure from live Telegram screenshots (`general` node_type)
+  const y2 = await addFolder(db, 0, 'مستوى ثاني', 'general');
+  const t2 = await addFolder(db, y2, 'ترم ثاني', 'general');
+  const cvs = await addFolder(db, t2, 'CVS BLOCK', 'general');
+  const patho = await addFolder(db, cvs, 'PATHOLOGY', 'general');
+  const drAmin = await addFolder(db, patho, 'د/ امين عقبة', 'general');
+  const globalRefs = await addFolder(db, patho, 'مراجع عالمية', 'general');
+  const cvsVideos = await addFolder(db, patho, 'فيديوهات CVS', 'general');
+  const practicalPatho = await addFolder(db, patho, 'قسم العملي Patho.CVS', 'general');
 
+  // 1. Exact forwarded file from screenshot: Robbins Essential Pathology 2021.pdf (82.1 MB)
+  const robbinsRes = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 2401,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      forward_origin: {
+        type: 'channel',
+        chat: { id: -100555444333, type: 'channel', title: 'FoundMed | Documents (Wail Al-duais)' },
+      },
+      document: {
+        file_id: 'f_robbins_2021',
+        file_unique_id: 'u_robbins_2021',
+        file_name: 'Robbins Essential Pathology 2021.pdf',
+        mime_type: 'application/pdf',
+        file_size: 86088089,
+      },
+      caption: 'مرجع روبن Robbin Essenials المختصر لأهم المعلومات (330 صفحة).\n#FoundMed\n#Pathology',
+    },
+  });
+  assert.equal(robbinsRes.status, 'inserted', 'Must match existing مراجع عالمية under PATHOLOGY instead of proposing a new hierarchy');
+  assert.equal(robbinsRes.folderId, globalRefs);
 
+  // 2. Lecture mentioning `د/ امين عقبة`
+  const drRes = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 2402,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      document: {
+        file_id: 'f_amin_lec1',
+        file_unique_id: 'u_amin_lec1',
+        file_name: 'Heart_Failure_Pathology.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'باثولوجي CVS محاضرة د/ امين عقبة',
+    },
+  });
+  assert.equal(drRes.status, 'inserted');
+  assert.equal(drRes.folderId, drAmin);
+
+  // 3. Video file for CVS Pathology -> `فيديوهات CVS` (never into PDF folders)
+  const vidRes = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 2403,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      video: {
+        file_id: 'f_cvs_vid1',
+        file_unique_id: 'u_cvs_vid1',
+        file_name: 'CVS_Pathology_Intro.mp4',
+        mime_type: 'video/mp4',
+      },
+      caption: 'فيديو شرح Pathology CVS',
+    },
+  });
+  assert.equal(vidRes.status, 'inserted');
+  assert.equal(vidRes.folderId, cvsVideos);
+
+  // 4. Practical lab handout -> `قسم العملي Patho.CVS`
+  const prRes = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 2404,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      document: {
+        file_id: 'f_cvs_lab1',
+        file_unique_id: 'u_cvs_lab1',
+        file_name: 'Patho_CVS_Lab_1.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'مذكرة عملي باثولوجي CVS',
+    },
+  });
+  assert.equal(prRes.status, 'inserted');
+  assert.equal(prRes.folderId, practicalPatho);
+
+  // 5. Manual Owner routing (`route_existing`) into `مراجع عالمية` succeeds (Screenshot 2 regression fix),
+  // while blocking only top-level structural Year containers (`مستوى ثاني`)
+  const pendJob = await run(
+    db,
+    `INSERT INTO ingestion_jobs (college_id, batch_id, sequence_no, source_chat_id, file_id, content_hash, original_filename, detected_type, clean_title, status)
+     VALUES ('default', 'b_manual', 1, '1001', 'f_manual_ref', 'h_manual_ref', 'Other_Book.pdf', 'pdf', 'Other Book', 'pending_approval')`,
+  );
+  const jobId = Number(pendJob.lastInsertRowid);
+
+  const blockedYear = await executeOwnerApprovalDecision(db, bot, env, {
+    ownerId: 1001,
+    jobId,
+    action: 'route_existing',
+    targetFolderId: y2,
+  });
+  assert.equal(blockedYear.ok, false, 'Top-level Year container should still reject direct file insertion');
+
+  const routeOk = await executeOwnerApprovalDecision(db, bot, env, {
+    ownerId: 1001,
+    jobId,
+    action: 'route_existing',
+    targetFolderId: globalRefs,
+  });
+  assert.equal(routeOk.ok, true, `Owner manual route_existing into مراجع عالمية must succeed: ${routeOk.text}`);
+  assert.equal(routeOk.status, 'inserted');
+  assert.equal(routeOk.folderId, globalRefs);
+});
+
+test('25. Strongest AI model ranking, full DB bot knowledge context, and multimodal PDF byte inspection', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  await run(db, 'INSERT INTO admins(telegram_id, role, username) VALUES (?, ?, ?)', [1001, 'owner', 'owner']);
+
+  const y2 = await addFolder(db, 0, 'مستوى ثاني', 'year');
+  const t2 = await addFolder(db, y2, 'ترم ثاني', 'term');
+  const cvs = await addFolder(db, t2, 'CVS BLOCK', 'block');
+  const patho = await addFolder(db, cvs, 'PATHOLOGY', 'subject');
+  const globalRefs = await addFolder(db, patho, 'مراجع عالمية', 'books');
+
+  // Seed existing file + topic + historical route so loadAuthoritativeFolderTree & loadBotKnowledgeContext expose rich DB knowledge
+  const { addContent } = await import('../src/db/d1/registry.js');
+  await addContent(db, globalRefs, 'Pathoma Review Book', 'f_prev_ref', 'pdf', 'owner', null, 1001);
+  await run(db, 'INSERT INTO topics(id, name, description) VALUES (1, ?, ?)', ['أمراض القلب CVS', 'مواضيع الباثولوجي']);
+  await run(db, 'INSERT INTO topic_folders(topic_id, folder_id) VALUES (1, ?)', [patho]);
+  await run(
+    db,
+    `INSERT INTO ingestion_jobs (college_id, batch_id, sequence_no, source_chat_id, source_chat_title, file_id, content_hash, original_filename, clean_title, detected_type, matched_folder_id, status)
+     VALUES ('default', 'b_hist', 1, '-1001', 'FoundMed | Documents', 'f_prev_ref', 'h_prev_ref', 'Pathoma.pdf', 'Pathoma Review Book', 'pdf', ?, 'inserted')`,
+    [globalRefs],
+  );
+
+  // Seed cached weak & strong models in ai_registry
+  await run(
+    db,
+    `INSERT INTO ai_registry (provider, model, endpoint, availability, capabilities)
+     VALUES ('google_gemini', 'gemini-2.0-flash-lite', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent', 'AVAILABLE', 'text_generation'),
+            ('google_gemini', 'gemini-2.5-pro', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent', 'AVAILABLE', 'text_generation')`,
+  );
+
+  const calledModels = [];
+  const capturedPayloads = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const modelMatch = u.match(/models\/([^:]+):generateContent/);
+    if (modelMatch) {
+      const modelName = modelMatch[1];
+      calledModels.push(modelName);
+      const parsedBody = JSON.parse(String(init.body || '{}'));
+      capturedPayloads.push(parsedBody);
+      const hasPdfInline = parsedBody?.contents?.[0]?.parts?.some((p) => p?.inline_data?.mime_type === 'application/pdf');
+      // Return null match on metadata-only round so Step 6 triggers binary PDF download, then match via inline PDF!
+      const replyObj = hasPdfInline
+        ? {
+            matchedFolderId: globalRefs,
+            confidence: 0.95,
+            cleanTitle: 'Braunwald Cardiovascular Pathology Reference',
+            level: 'مستوى ثاني',
+            term: 'ترم ثاني',
+            block: 'CVS BLOCK',
+            subject: 'PATHOLOGY',
+            section: 'مراجع وكتب',
+            teachingMode: null,
+            instructorName: null,
+            reason: 'تمت قراءة محتوى ملف الـ PDF وتحديد أنه مرجع باثولوجي عالمي يطابق قسم مراجع عالمية.',
+          }
+        : {
+            matchedFolderId: null,
+            confidence: 0.25,
+            cleanTitle: 'Unknown Document',
+            reason: 'الاسم والميتاداتا غير كافيين؛ يلزم فحص محتوى الملف.',
+          };
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(replyObj) }] } }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return originalFetch(url, init);
+  };
+
+  try {
+    const bot = {
+      ...createFakeBot(),
+      downloadFileBytes: async () => ({
+        bytes: new TextEncoder().encode('%PDF-1.4\n/Title (Cardio Ref)\n%%EOF'),
+        filePath: 'documents/doc_99.pdf',
+      }),
+    };
+    const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001', GEMINI_API_KEY: 'test-gemini-key' };
+
+    const res = await ingestTelegramAcademicMessage({
+      db,
+      bot,
+      env,
+      message: {
+        message_id: 2501,
+        chat: { id: 1001, type: 'private' },
+        from: { id: 1001 },
+        document: {
+          file_id: 'f_unlabeled_pdf',
+          file_unique_id: 'u_unlabeled_pdf',
+          file_name: 'document_8831.pdf',
+          mime_type: 'application/pdf',
+          file_size: 250000,
+        },
+        caption: '',
+      },
+    });
+
+    assert.equal(res.status, 'inserted');
+    assert.equal(res.folderId, globalRefs);
+    assert.ok(calledModels.length >= 2);
+    assert.equal(calledModels[0], 'gemini-2.5-pro', 'Strongest model (gemini-2.5-pro) MUST be prioritized before flash-lite');
+
+    // Verify full bot DB context was sent to AI
+    const firstUserText = capturedPayloads[0].contents[0].parts.find((p) => p.text).text;
+    assert.ok(firstUserText.includes('Pathoma Review Book'), 'AI prompt must include existing sample files in folders');
+    assert.ok(firstUserText.includes('أمراض القلب CVS'), 'AI prompt must include bot topics knowledge');
+    assert.ok(firstUserText.includes('FoundMed | Documents'), 'AI prompt must include historical approved routes');
+
+    // Verify Step 6 passed raw PDF bytes as inline_data to Gemini
+    const secondParts = capturedPayloads[capturedPayloads.length - 1].contents[0].parts;
+    assert.ok(secondParts.some((p) => p?.inline_data?.mime_type === 'application/pdf'), 'Step 6 must inspect real PDF bytes via Gemini inline_data');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('26. OOXML (.docx) ZIP decompression reads internal XML text with zero node:* imports', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const t1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const anat = await addFolder(db, t1, 'التشريح (Anatomy)', 'subject');
+  const th = await addFolder(db, anat, 'النظري', 'theory');
+  const doc = await addFolder(db, th, 'د. عارف عبد المغني', 'doctor');
+  const lec = await addFolder(db, doc, 'محاضرات', 'document');
+
+  // Build minimal valid DEFLATE-compressed ZIP with `word/document.xml` using Web CompressionStream('deflate-raw')
+  const fileNameBytes = new TextEncoder().encode('word/document.xml');
+  const xmlBytes = new TextEncoder().encode(
+    '<w:document><w:body><w:p><w:r><w:t>السنة الأولى الفصل الأول مادة التشريح النظري د. عارف عبد المغني محاضرات Upper Limb</w:t></w:r></w:p></w:body></w:document>',
+  );
+  const compressedBuf = await new globalThis.Response(
+    new globalThis.Blob([xmlBytes]).stream().pipeThrough(new globalThis.CompressionStream('deflate-raw')),
+  ).arrayBuffer();
+  const compBytes = new Uint8Array(compressedBuf);
+
+  const lfh = new Uint8Array(30 + fileNameBytes.length);
+  const lfhView = new DataView(lfh.buffer);
+  lfhView.setUint32(0, 0x04034b50, true);
+  lfhView.setUint16(4, 20, true);
+  lfhView.setUint16(8, 8, true); // deflate
+  lfhView.setUint32(18, compBytes.length, true);
+  lfhView.setUint32(22, xmlBytes.length, true);
+  lfhView.setUint16(26, fileNameBytes.length, true);
+  lfh.set(fileNameBytes, 30);
+
+  const cdOffset = lfh.length + compBytes.length;
+  const cd = new Uint8Array(46 + fileNameBytes.length);
+  const cdView = new DataView(cd.buffer);
+  cdView.setUint32(0, 0x02014b50, true);
+  cdView.setUint16(4, 20, true);
+  cdView.setUint16(6, 20, true);
+  cdView.setUint16(10, 8, true);
+  cdView.setUint32(20, compBytes.length, true);
+  cdView.setUint32(24, xmlBytes.length, true);
+  cdView.setUint16(28, fileNameBytes.length, true);
+  cdView.setUint32(42, 0, true);
+  cd.set(fileNameBytes, 46);
+
+  const eocd = new Uint8Array(22);
+  const eocdView = new DataView(eocd.buffer);
+  eocdView.setUint32(0, 0x06054b50, true);
+  eocdView.setUint16(8, 1, true);
+  eocdView.setUint16(10, 1, true);
+  eocdView.setUint32(12, cd.length, true);
+  eocdView.setUint32(16, cdOffset, true);
+
+  const zipBytes = new Uint8Array(lfh.length + compBytes.length + cd.length + eocd.length);
+  zipBytes.set(lfh, 0);
+  zipBytes.set(compBytes, lfh.length);
+  zipBytes.set(cd, cdOffset);
+  zipBytes.set(eocd, cdOffset + cd.length);
+
+  const bot = {
+    ...createFakeBot(),
+    downloadFileBytes: async () => ({ bytes: zipBytes, filePath: 'documents/file.docx' }),
+  };
+
+  const res = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 2601,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      document: {
+        file_id: 'f_ooxml_doc',
+        file_unique_id: 'u_ooxml_doc',
+        file_name: 'file_9981.docx',
+        mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        file_size: zipBytes.length,
+      },
+      caption: '',
+    },
+  });
+
+  assert.equal(res.status, 'inserted', 'OOXML DOCX internal content must be extracted and routed automatically');
+  assert.equal(res.folderId, lec);
+});

@@ -91,18 +91,21 @@ export async function geminiRequest({
   timeoutMs = REQUEST_TIMEOUT_MS,
   temperature = 0.2,
   inlineImages = null,
+  inlineMedia = null,
 }) {
   const userParts = [];
-  if (Array.isArray(inlineImages)) {
-    for (const img of inlineImages) {
-      if (img?.base64Data && img?.mimeType) {
-        userParts.push({
-          inline_data: {
-            mime_type: String(img.mimeType),
-            data: String(img.base64Data),
-          },
-        });
-      }
+  const mediaList = [
+    ...(Array.isArray(inlineImages) ? inlineImages : []),
+    ...(Array.isArray(inlineMedia) ? inlineMedia : []),
+  ];
+  for (const media of mediaList) {
+    if (media?.base64Data && media?.mimeType) {
+      userParts.push({
+        inline_data: {
+          mime_type: String(media.mimeType),
+          data: String(media.base64Data),
+        },
+      });
     }
   }
   userParts.push({ text: prompt });
@@ -196,14 +199,59 @@ export async function request({
   timeoutMs = REQUEST_TIMEOUT_MS,
   temperature = 0.2,
   inlineImages = null,
+  inlineMedia = null,
 }) {
   if (item.provider === 'google_gemini') {
-    return geminiRequest({ item, prompt, systemPrompt, fetchImpl, env, timeoutMs, temperature, inlineImages });
+    return geminiRequest({
+      item,
+      prompt,
+      systemPrompt,
+      fetchImpl,
+      env,
+      timeoutMs,
+      temperature,
+      inlineImages,
+      inlineMedia,
+    });
   }
   if (item.provider === 'groq' || item.provider === 'openrouter') {
     return openAiCompatibleRequest({ item, prompt, systemPrompt, fetchImpl, env, timeoutMs, temperature });
   }
   throw new Error(`Unsupported AI provider: ${item.provider}`);
+}
+
+/**
+ * Rank discovered/persisted AI models by reasoning & multimodal capability so
+ * stronger models (e.g., Gemini 2.5 Pro/Flash, 70B+, DeepSeek-R1/V3, Qwen-72B+)
+ * are tried before lightweight/small models when classifying complex academic files.
+ */
+export function scoreModelCapability(item) {
+  const model = String(item?.model ?? '').toLowerCase();
+  const provider = String(item?.provider ?? '').toLowerCase();
+  if (!model) return -100;
+
+  let score = 0;
+  if (provider === 'google_gemini') score += 10; // Native PDF/image/audio multimodal support
+
+  if (/(?:gemini-3(?:\.\d+)?-pro|gemini-2\.5-pro|opus|sonnet|gpt-4o|o1|o3|claude-3\.7|claude-4)/.test(model)) {
+    score += 45;
+  } else if (/(?:gemini-2\.5-flash|gemini-3(?:\.\d+)?-flash)/.test(model) && !model.includes('lite')) {
+    score += 38;
+  } else if (/(?:deepseek-r1|deepseek-v3|deepseek-chat|qwen.*(?:72b|110b|235b|qwq)|llama-3\.3-70b|llama-3\.1-70b|llama-3\.2-90b|gpt-oss-120b|405b|120b)/.test(model)) {
+    score += 34;
+  } else if (/(?:gemini-2\.0-flash|gemini-1\.5-pro|gemma-3-27b|mixtral-8x22b|mistral-large|70b|72b)/.test(model) && !model.includes('lite')) {
+    score += 24;
+  } else if (/(?:32b|27b|24b|gpt-4o-mini|gemini-1\.5-flash)/.test(model)) {
+    score += 14;
+  }
+
+  if (/(?:flash-lite|lite\b|\b1b\b|\b2b\b|\b3b\b|\b4b\b|\b7b\b|\b8b\b|\b9b\b|nano)/.test(model)) {
+    score -= 18;
+  }
+  if (/preview|exp/.test(model) && !/2\.5|3/.test(model)) {
+    score -= 4;
+  }
+  return score;
 }
 
 /**

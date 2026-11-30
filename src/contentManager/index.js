@@ -41,6 +41,7 @@ import {
   canonicalizeFacetEntry,
   doesFolderMatchFacet,
   inferFolderSemanticRole,
+  isGlobalReferenceResource,
   resolveAcademicHierarchyFromTree,
 } from './taxonomy.js';
 import {
@@ -329,10 +330,21 @@ async function buildProposalEditMenu(db, jobId, env = {}) {
       }]);
     }
   }
+  const isGlobalBooks =
+    isGlobalReferenceResource(meta.section || '', meta) &&
+    String(meta.sectionNodeType || '').toLowerCase() === 'books';
   keyboard.push([{ text: '📂 اختيار وجهة موجودة', callback_data: `cm_app_pick:${jobId}:0` }]);
   if (isExactExisting) {
     keyboard.push([{ text: '✅ القسم موجود بالفعل — إدراج هنا الآن', callback_data: `cm_app_route:${jobId}:${liveResolution.matchedNode.id}` }]);
-  } else if (!isAmbiguous && segments.length && meta.level && meta.term && meta.subject && meta.teachingMode && (meta.instructorName || meta.contentProviderName) && meta.section) {
+  } else if (
+    !isAmbiguous &&
+    segments.length &&
+    meta.level &&
+    meta.term &&
+    meta.subject &&
+    (isGlobalBooks || (meta.teachingMode && (meta.instructorName || meta.contentProviderName))) &&
+    meta.section
+  ) {
     keyboard.push([{ text: '✅ اعتماد إنشاء المسار وإدراج الملف', callback_data: `cm_app_create:${jobId}` }]);
   }
   keyboard.push([{ text: '⬅️ تفاصيل الطلب', callback_data: `cm_app_view:${jobId}` }]);

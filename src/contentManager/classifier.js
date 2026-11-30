@@ -28,6 +28,7 @@ import {
   discoverOpenrouterModels,
   isModelSuitableForMedbot,
   request as callAiProvider,
+  scoreModelCapability,
 } from '../ai/providers.js';
 import { getSingleCollegeSecretsMap } from '../security/workerSecretVault.js';
 import {
@@ -37,6 +38,7 @@ import {
   doesFolderMatchFacet,
   extractBilingualAcademicFacets,
   inferFolderSemanticRole,
+  isGlobalReferenceResource,
   isMediaCompatibleWithFolder,
   normalizeAcademicToken,
   normalizeContentProviderName,
@@ -288,9 +290,32 @@ export async function loadAuthoritativeFolderTree(db) {
     db,
     'SELECT id, parent_id, name, node_type, description, keywords FROM folders ORDER BY COALESCE(parent_id, 0) ASC, id ASC',
   );
+  const contentRows = await all(
+    db,
+    'SELECT folder_id, title, file_type FROM content ORDER BY id DESC LIMIT 1500',
+  ).catch(() => []);
+
+  const statsByFolder = new Map();
+  for (const cRow of contentRows) {
+    const fid = Number(cRow?.[0] || 0);
+    if (!fid) continue;
+    let entry = statsByFolder.get(fid);
+    if (!entry) {
+      entry = { count: 0, samples: [] };
+      statsByFolder.set(fid, entry);
+    }
+    entry.count += 1;
+    if (entry.samples.length < 3) {
+      const title = String(cRow?.[1] || '').trim();
+      const ftype = String(cRow?.[2] || '').trim();
+      if (title) entry.samples.push(ftype ? `${title} (${ftype})` : title);
+    }
+  }
+
   const byId = new Map();
   for (const row of rows) {
     const id = Number(row[0]);
+    const stats = statsByFolder.get(id);
     byId.set(id, {
       id,
       parentId: row[1] === null || row[1] === undefined ? 0 : Number(row[1]),
@@ -299,6 +324,8 @@ export async function loadAuthoritativeFolderTree(db) {
       description: String(row[4] || '').trim(),
       keywords: String(row[5] || '').trim(),
       childrenIds: [],
+      fileCount: stats ? stats.count : 0,
+      sampleFiles: stats ? stats.samples : [],
     });
   }
   for (const node of byId.values()) {
@@ -308,6 +335,7 @@ export async function loadAuthoritativeFolderTree(db) {
   }
 
   const nodes = [];
+  const enrichedById = new Map();
   for (const node of byId.values()) {
     const chain = [];
     const visited = new Set();
@@ -317,16 +345,70 @@ export async function loadAuthoritativeFolderTree(db) {
       chain.unshift(cur);
       cur = cur.parentId ? byId.get(cur.parentId) : null;
     }
-    nodes.push({
+    const enriched = {
       ...node,
       chain,
       fullPath: chain.map((c) => c.name).join(' / '),
       depth: chain.length,
       isLeaf: node.childrenIds.length === 0,
       normalizedChainTokens: chain.map((c) => normalizeAcademicToken(`${c.name} ${c.keywords || ''}`)),
+    };
+    nodes.push(enriched);
+    enrichedById.set(enriched.id, enriched);
+  }
+  return { byId: enrichedById, nodes };
+}
+
+/**
+ * Load read-only contextual knowledge from MEDBOT database tables (`topics`, `topic_folders`,
+ * and recent approved/inserted `ingestion_jobs`) so AI understands real bot naming and routing patterns.
+ */
+export async function loadBotKnowledgeContext(db, tree) {
+  const topicRows = await all(
+    db,
+    `SELECT t.name, f.id, f.name
+     FROM topics t
+     LEFT JOIN topic_folders tf ON tf.topic_id = t.id
+     LEFT JOIN folders f ON f.id = tf.folder_id
+     ORDER BY t.id DESC LIMIT 40`,
+  ).catch(() => []);
+
+  const topicsMap = new Map();
+  for (const [tTitle, fid, fName] of topicRows) {
+    const title = String(tTitle || '').trim();
+    if (!title) continue;
+    if (!topicsMap.has(title)) topicsMap.set(title, []);
+    if (fid) {
+      const fullPath = tree?.byId?.get(Number(fid))?.fullPath || fName || `#${fid}`;
+      const list = topicsMap.get(title);
+      if (list.length < 4 && !list.includes(fullPath)) list.push(fullPath);
+    }
+  }
+
+  const routeRows = await all(
+    db,
+    `SELECT source_chat_title, original_filename, clean_title, matched_folder_id
+     FROM ingestion_jobs
+     WHERE status = 'inserted' AND matched_folder_id IS NOT NULL
+     ORDER BY id DESC LIMIT 30`,
+  ).catch(() => []);
+
+  const recentApprovedRoutes = [];
+  for (const [chatTitle, origName, cleanTitle, matchedFid] of routeRows) {
+    const folderPath = tree?.byId?.get(Number(matchedFid))?.fullPath || null;
+    if (!folderPath) continue;
+    recentApprovedRoutes.push({
+      sourceChannel: chatTitle || null,
+      file: cleanTitle || origName,
+      folderId: Number(matchedFid),
+      folderPath,
     });
   }
-  return { byId, nodes };
+
+  return {
+    topics: [...topicsMap.entries()].slice(0, 20).map(([topic, paths]) => ({ topic, paths })),
+    recentApprovedRoutes: recentApprovedRoutes.slice(0, 15),
+  };
 }
 
 /**
@@ -453,24 +535,175 @@ function bytesToBase64(bytes) {
   return typeof globalThis.btoa === 'function' ? globalThis.btoa(binary) : '';
 }
 
-function dedupeProviderPool(items) {
+function decodeXmlEntities(xmlText = '') {
+  return String(xmlText || '')
+    .replace(/<w:p\b[^>]*>|<w:br\b[^>]*\/>|<a:p\b[^>]*>|<\/si>|<\/row>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Pure Web-API OOXML (.docx / .pptx / .xlsx) text extractor with zero `node:*` imports.
+ */
+async function extractOoxmlTextFromZip(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (arr.byteLength < 22 || arr[0] !== 0x50 || arr[1] !== 0x4b) return '';
+  if (typeof globalThis.DecompressionStream !== 'function' || typeof globalThis.Blob !== 'function') return '';
+
+  const view = new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, arr.byteLength - 65558);
+  for (let i = arr.byteLength - 22; i >= minOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return '';
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  let cdOffset = view.getUint32(eocdOffset + 16, true);
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const wantedParts = [];
+
+  for (let idx = 0; idx < totalEntries && cdOffset + 46 <= arr.byteLength; idx++) {
+    if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
+    const method = view.getUint16(cdOffset + 10, true);
+    const compressedSize = view.getUint32(cdOffset + 20, true);
+    const nameLen = view.getUint16(cdOffset + 28, true);
+    const extraLen = view.getUint16(cdOffset + 30, true);
+    const commentLen = view.getUint16(cdOffset + 32, true);
+    const localOffset = view.getUint32(cdOffset + 42, true);
+    const fileName = decoder.decode(arr.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+
+    const isWanted =
+      /^(?:word\/(?:document|header1|footer1)\.xml|ppt\/slides\/slide[1-8]\.xml|xl\/sharedStrings\.xml|docProps\/core\.xml)$/i.test(
+        fileName,
+      );
+    if (!isWanted || compressedSize <= 0 || compressedSize > 4 * 1024 * 1024) continue;
+    if (localOffset + 30 > arr.byteLength || view.getUint32(localOffset, true) !== 0x04034b50) continue;
+
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compressedSize > arr.byteLength) continue;
+    const compressedSlice = arr.subarray(dataStart, dataStart + compressedSize);
+
+    try {
+      let xmlStr = '';
+      if (method === 0) {
+        xmlStr = decoder.decode(compressedSlice);
+      } else if (method === 8) {
+        const stream = new globalThis.Blob([compressedSlice]).stream().pipeThrough(
+          new globalThis.DecompressionStream('deflate-raw'),
+        );
+        const decompressed = await new globalThis.Response(stream).arrayBuffer();
+        xmlStr = decoder.decode(decompressed);
+      }
+      const clean = decodeXmlEntities(xmlStr);
+      if (clean) wantedParts.push(clean);
+    } catch {
+      // Ignore corrupt entry and proceed with other slides/parts
+    }
+    if (wantedParts.join('\n').length >= 3500) break;
+  }
+
+  return wantedParts.join('\n').slice(0, 3500).trim();
+}
+
+async function extractReadableContentFromBytes(bytes, descriptor) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (!arr.byteLength) return { excerpt: '', inlineMediaItem: null };
+  const dtype = String(descriptor?.detectedType || 'doc').toLowerCase();
+  const mime = String(descriptor?.mimeType || '').toLowerCase();
+
+  if (dtype === 'photo') {
+    const base64Data = bytesToBase64(arr);
+    return {
+      excerpt: '',
+      inlineMediaItem: base64Data ? { mimeType: mime || 'image/jpeg', base64Data } : null,
+    };
+  }
+
+  if (dtype === 'audio') {
+    const base64Data = arr.byteLength <= 12 * 1024 * 1024 ? bytesToBase64(arr) : '';
+    return {
+      excerpt: '',
+      inlineMediaItem: base64Data ? { mimeType: mime || 'audio/mpeg', base64Data } : null,
+    };
+  }
+
+  if (dtype === 'video') {
+    const base64Data = arr.byteLength <= 10 * 1024 * 1024 ? bytesToBase64(arr) : '';
+    return {
+      excerpt: '',
+      inlineMediaItem: base64Data ? { mimeType: mime || 'video/mp4', base64Data } : null,
+    };
+  }
+
+  if (dtype === 'word' || dtype === 'powerpoint' || dtype === 'spreadsheet') {
+    const ooxmlText = await extractOoxmlTextFromZip(arr);
+    if (ooxmlText) return { excerpt: ooxmlText, inlineMediaItem: null };
+  }
+
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const textSample = decoder.decode(arr.subarray(0, Math.min(arr.byteLength, 256 * 1024)));
+  const excerpt = dtype === 'pdf'
+    ? extractPdfMetadataAndReadableText(textSample)
+    : textSample.replace(/\s+/g, ' ').trim().slice(0, 2500);
+
+  let inlineMediaItem = null;
+  if (dtype === 'pdf' && arr.byteLength <= 15 * 1024 * 1024) {
+    const base64Data = bytesToBase64(arr);
+    if (base64Data) {
+      inlineMediaItem = { mimeType: 'application/pdf', base64Data };
+    }
+  }
+  return { excerpt, inlineMediaItem };
+}
+
+function rankAndDedupeProviderPool(items) {
   const dedup = new Map();
   for (const item of items) {
     if (!item || !isModelSuitableForMedbot(item)) continue;
     dedup.set(`${item.provider}|${item.model}|${item.endpoint || ''}`, item);
   }
-  return [...dedup.values()];
+  return [...dedup.values()].sort((a, b) => {
+    const capDiff = scoreModelCapability(b) - scoreModelCapability(a);
+    if (capDiff !== 0) return capDiff;
+    const readyA = a.availability === 'READY' ? 1 : 0;
+    const readyB = b.availability === 'READY' ? 1 : 0;
+    if (readyA !== readyB) return readyB - readyA;
+    return Number(b.success_rate || 0) - Number(a.success_rate || 0);
+  });
 }
 
 /**
- * Discover and query configured AI providers (Gemini, Groq, OpenRouter) for
- * structured JSON classification against the authoritative hierarchy tree.
+ * Discover and query configured AI providers (Gemini, Groq, OpenRouter) ordered by
+ * strongest reasoning & multimodal capability for structured JSON classification.
  */
 async function classifyWithAiProviders(
   db,
   env,
-  { descriptor, tree, facets, documentExcerpt = '', batchContextText = '', inlineImages = null },
+  {
+    descriptor,
+    tree,
+    facets,
+    documentExcerpt = '',
+    batchContextText = '',
+    knowledgeContext = null,
+    inlineMedia = null,
+    inlineImages = null,
+  },
 ) {
+  const effectiveInlineMedia = inlineMedia?.length ? inlineMedia : inlineImages?.length ? inlineImages : null;
   const collegeSecrets = await getSingleCollegeSecretsMap(db, env).catch(() => ({}));
   const effectiveEnv = { ...env, ...collegeSecrets };
 
@@ -480,7 +713,7 @@ async function classifyWithAiProviders(
   if (!hasGemini && !hasGroq && !hasOpenRouter) return null;
 
   const persisted = await aiRegistryGetHealthy(db).catch(() => []);
-  const persistedPool = dedupeProviderPool(
+  const persistedPool = rankAndDedupeProviderPool(
     persisted.map((r) => ({
       id: r[0],
       provider: r[1],
@@ -492,18 +725,18 @@ async function classifyWithAiProviders(
     })),
   );
 
-  // Use healthy persisted models first to eliminate discovery latency on bursts.
-  // Only discover from network APIs when no suitable healthy models are cached yet.
-  let pool = persistedPool;
-  if (inlineImages?.length && hasGemini) {
-    pool = persistedPool.filter((m) => m.provider === 'google_gemini');
-  }
+  let pool = effectiveInlineMedia?.length && hasGemini
+    ? persistedPool.filter((m) => m.provider === 'google_gemini')
+    : persistedPool;
 
-  if (!pool.length) {
+  const maxCachedScore = pool.reduce((mx, m) => Math.max(mx, scoreModelCapability(m)), 0);
+  const needsDiscovery = !pool.length || maxCachedScore < 85;
+
+  if (needsDiscovery) {
     const discovered = await Promise.allSettled([
       hasGemini ? discoverGeminiModels(fetch, effectiveEnv) : Promise.resolve([]),
-      !inlineImages?.length && hasGroq ? discoverGroqModels(fetch, effectiveEnv) : Promise.resolve([]),
-      !inlineImages?.length && hasOpenRouter ? discoverOpenrouterModels(fetch, effectiveEnv) : Promise.resolve([]),
+      !effectiveInlineMedia?.length && hasGroq ? discoverGroqModels(fetch, effectiveEnv) : Promise.resolve([]),
+      !effectiveInlineMedia?.length && hasOpenRouter ? discoverOpenrouterModels(fetch, effectiveEnv) : Promise.resolve([]),
     ]);
     const discoveredItems = [];
     for (const d of discovered) {
@@ -511,17 +744,21 @@ async function classifyWithAiProviders(
         discoveredItems.push(...d.value);
       }
     }
-    pool = dedupeProviderPool([...persistedPool, ...discoveredItems]);
-    if (inlineImages?.length && hasGemini && !pool.some((m) => m.provider === 'google_gemini')) {
-      pool.unshift({
-        provider: 'google_gemini',
-        model: 'gemini-3.1-flash-lite',
-        endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
-      });
+    pool = rankAndDedupeProviderPool([...persistedPool, ...discoveredItems]);
+    if (effectiveInlineMedia?.length && hasGemini) {
+      const geminiOnly = pool.filter((m) => m.provider === 'google_gemini');
+      pool = geminiOnly.length ? geminiOnly : pool;
+      if (!pool.some((m) => m.provider === 'google_gemini')) {
+        pool.unshift({
+          provider: 'google_gemini',
+          model: 'gemini-2.5-flash',
+          endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+        });
+      }
     }
   }
 
-  pool = pool.slice(0, 6);
+  pool = pool.slice(0, 8);
   if (!pool.length) return null;
 
   for (const item of pool) {
@@ -538,49 +775,45 @@ async function classifyWithAiProviders(
     }
   }
 
-  // Give the classifier the complete live academic tree, not an arbitrary first-page subset.
-  // This prevents valid destination folders deeper in large hierarchies from being invisible to AI.
-  const hierarchyLines = tree.nodes.map(
-    (n) => `${n.id}|${n.fullPath}|${n.nodeType}|${n.isLeaf ? 1 : 0}`,
-  );
+  // Provide the complete live academic hierarchy INCLUDING sample existing files & descriptions
+  // so the strongest models understand the bot's actual naming & organization structure.
+  const hierarchyNodes = tree.nodes.map((n) => ({
+    id: n.id,
+    path: n.fullPath,
+    role: inferFolderSemanticRole(n, tree),
+    type: n.nodeType,
+    isLeaf: Boolean(n.isLeaf),
+    files: Number(n.fileCount || 0),
+    ...(n.description ? { desc: n.description.slice(0, 100) } : {}),
+    ...(n.sampleFiles?.length ? { samples: n.sampleFiles.slice(0, 2) } : {}),
+  }));
 
   const systemPrompt = [
-    'أنت محرك التصنيف الأكاديمي الذكي لمنصة MEDBOT. افهم المورد وسياقه قبل اختيار وجهته.',
-    'اقرأ اسم الملف والوصف ومصدر إعادة التوجيه وسياق الدفعة والمقتطف المتاح، ثم قارنها بجميع المسارات الموجودة في الشجرة الأكاديمية الكاملة.',
-    'لا تجعل امتداد الملف أو كونه PDF/كتاباً هو أساس اختيار القسم؛ امتداد الملف يحدد صيغة التخزين فقط، وليس مصدره الأكاديمي أو غرضه.',
-    'ميّز بدقة بين مادة أو كتاب أعدّه/قدّمه مدرس المادة، وبين كتاب مرجعي أو مصدر عالمي مستقل، وبين المحاضرات والملخصات والأبحاث والاختبارات والوسائط التعليمية الأخرى.',
-    'لا تصنف المورد على أنه كتاب الدكتور لمجرد أنه كتاب أو PDF. يجب أن توجد قرينة فعلية على نسبته إلى مدرس المادة، مثل اسم المدرس أو وصف صريح أو سياق موثوق.',
-    'إذا دل الاسم أو المؤلف أو الناشر أو المنصة أو سياق الإرسال على أنه مرجع خارجي/عالمي، فاختر القسم الموجود الذي يعبر عن المراجع العالمية أو المراجع الخارجية، إن كان موجوداً.',
-    'لا تفترض أسماء أقسام ثابتة ولا تفرض تصنيفاً مسبقاً؛ استخدم أسماء الأقسام ومساراتها الفعلية كما تظهر في الشجرة، واختر أدق قسم فرعي مناسب.',
-    'قيّم المسار كاملاً من المستوى والترم والبلوك والمادة إلى القسم النهائي، ولا تختر قسماً لمجرد تطابق كلمة عامة إذا كان هناك قسم أدق وأكثر دلالة.',
-    'الهيكل الأكاديمي المعتمد: المستوى الدراسي يحتوي ترمين؛ الترم يحتوي بلوكات و/أو مواد طولية؛ كل بلوك يضم مواد متعددة (مثل التشريح والأنسجة والفسيولوجيا والمرضيات والفارما والباطنة وطب المجتمع والكيمياء الحيوية والميكروبيولوجي وغيرها)، والمادة الطولية يمكن أن توجد مباشرة تحت الترم دون بلوك.'
-    + ' كل مادة لها فرعان أساسيان: النظري والعملي. داخل كل فرع مجلد مستقل للدكتور/المدرس أو لمقدم الشروحات عند اختلافه، وداخل هذا المجلد تصنف الموارد إلى فيديوهات وتسجيلات صوتية وتفريغات وكتب ومراجع وسلايدات وملخصات ونماذج اختبارات وأسئلة وغيرها.'
-    + ' إذا كان هناك مقدم شرح آخر أو مصدر بيانات مستقل، أنشئ مجلداً باسم مقدم الشروحات أو المصدر داخل فرع النظري/العملي، ولا تخلطه بمجلد دكتور المادة. إذا كان نوع البيانات أو اسم مقدمها جديداً، اقترح اسماً واضحاً ولا تفرض قائمة مغلقة لأنواع الموارد.'
-    + ' لا تعتبر المادة مكتملة التصنيف إذا لم تحدد النظري/العملي واسم الدكتور/مقدم الشروحات. إذا غابت معلومة، أوقف الإدراج واطلب من المالك استكمالها بدلاً من التخمين.',
-    'إذا كان القسم المناسب موجوداً، أرجع ID ذلك القسم الموجود فقط وثقة تعكس قوة الأدلة. لا تخترع معرفات أو مسارات موجودة بالفعل تحت اسم مختلف.',
-    'إذا لم تستطع التمييز بثقة بين قسمين، أو لم تجد وجهة مناسبة، أرجع matchedFolderId: null وثقة منخفضة مع توضيح سبب الالتباس واقتراح المسار للمراجعة.',
-    'ابحث أولاً عن أقرب عقدة موجودة وذات صلة في أي مستوى من الشجرة، ولا تشترط أن تكون المادة أو القسم النهائي موجوداً. استعمل أقرب أب صحيح ثم اقترح فقط العقد الناقصة تحته.',
-    'استخرج اسم الدكتور/المدرس من اسم الملف والوصف والسياق ومحتوى الملف عند توفره. ميّز بين اسم المدرس وبين اسم المؤلف أو المرجع الخارجي، ولا تخترع اسماً عند غياب الدليل.',
-    'حدّد ما إذا كان المورد تابعاً للمسار النظري أو العملي/المختبر/السريري عندما توجد قرينة. ضع هذا التصنيف في موضعه الصحيح داخل المادة، ثم أضف مجلد المدرس عند ثبوت الاسم، ثم نوع المحتوى.',
-    'إذا غاب أي مستوى مطلوب مثل السنة أو الترم أو البلوك أو المادة أو النظري/العملي أو مجلد المدرس أو نوع المورد، اقترح إنشاء العقدة الناقصة فقط. لا تُنشئها ولا تُدرج المورد؛ كل المقترحات تنتظر موافقة المالك/المشرف.',
-    'اتبع تسمية موحدة: السنوات بصيغة السنة الأولى/الثانية...؛ الفصول بصيغة الفصل الأول/الثاني؛ المواد باسم عربي واضح يتبعه الاسم الإنجليزي بين قوسين عند معرفته؛ المدرس بصيغة د. الاسم؛ مسارا التدريس بصيغة النظري والعملي؛ وأنواع الموارد بأسماء عربية جمع واضحة مثل محاضرات، ملخصات، فيديوهات، تسجيلات صوتية، صور وفلاشات، مراجع وكتب، وبنوك أسئلة واختبارات. لا تكرر المرادفات أو تنشئ اختلافات شكلية لنفس الاسم.',
-    'أرجع proposedSegments مرتبة من أقرب عقدة موجودة إلى الورقة المطلوبة، ولا تعِد إدراج أي عقدة موجودة في المسار الأب. أرفق nodeType مناسباً لكل عقدة، واستخدم doctor للمدرس وtheory أو practical لمسار التدريس.',
-    'تعامل مع الصور والصوت والفيديو والمستندات والروابط والنصوص وفق المعلومات والمحتوى المتاح فعلياً لكل وسيط؛ لا تستنتج محتوى غير متاح ولا تستبعد نوعاً من الموارد لمجرد اختلاف صيغته.',
-    'أجب بصيغة JSON فقط بدون أي نص إضافي.',
+    'أنت محرك التصنيف الأكاديمي الذكي فائق الدقة لمنصة MEDBOT.',
+    'لديك صلاحية قراءة الشجرة الأكاديمية الكاملة للبوت + أمثلة الملفات المخزنة داخل كل قسم + المواضيع + سجل التوجيهات الناجحة السابقة.',
+    'القاعدة الذهبية: افحص `existingHierarchy` و`botKnowledge` بدقة قبل أي اقتراح. إذا كان القسم المناسب موجوداً بالفعل في قاعدة البيانات (سواء بهيكل كامل أو بهيكل مضغوط مباشر تحت المادة مثل `Subject / مراجع عالمية` أو `Subject / فيديوهات CVS` أو `Subject / د/ امين عقبة` أو `Subject / قسم العملي Patho.CVS`)، فأرجع `matchedFolderId` الخاص بذلك المجلد الموجود فوراً ولا تقترح إنشاء تسلسل بديل!',
+    'انتبه لعلامات القنوات والناشرين في `forwardSourceTitle` (مثل `#FoundMed` من قناة `FoundMed | Documents`)؛ فهي اسم قناة مصدر وليست بلوكاً ولا سنة دراسية.',
+    'لا تخلط صيغ الوسائط: لا تضع PDF أو كتاباً داخل مجلد فيديوهات أو صوتيات، ولا تضع فيديو داخل مجلد كتب/مراجع.',
+    'الكتب والمراجع العالمية الشهيرة (مثل Robbins, Pathoma, Gray\'s Anatomy, Guyton, First Aid) بدون دكتور محدد تتبع مجلد المراجع/الكتب الموجود (مثل `مراجع عالمية` أو `مراجع وكتب`) ولا تتطلب اختراع مجلد دكتور.',
+    'إذا تكررت المادة أو الدكتور في أكثر من سنة أو ترم ولم يحدد النص أيهما، أو غاب قسم مناسب فعلياً، فأرجع `matchedFolderId: null` مع أقرب `closestParentId` موجود واقترح العقد الناقصة تحته فقط دون إعادة إدراج أي أب موجود.',
+    'استخرج `cleanTitle`, `level`, `term`, `block`, `subject`, `section`, `teachingMode`, `instructorName`, `contentProviderName`, و`reason` باللغة العربية بدقة.',
+    'أجب بصيغة JSON صالحة فقط بدون أي نص إضافي.',
   ].join('\n');
 
   const userPrompt = JSON.stringify({
     task: 'classify_academic_resource',
-    existingHierarchy: hierarchyLines,
+    existingHierarchy: hierarchyNodes,
+    botKnowledge: knowledgeContext || { topics: [], recentApprovedRoutes: [] },
     resource: {
       originalFilename: descriptor.originalFilename,
       detectedType: descriptor.detectedType,
       mimeType: descriptor.mimeType,
+      fileSize: descriptor.fileSize || null,
       caption: descriptor.caption,
       text: descriptor.text || null,
       forwardSourceTitle: descriptor.forwardChatTitle,
       batchContext: batchContextText || null,
-      documentExcerpt: documentExcerpt ? documentExcerpt.slice(0, 1500) : null,
+      documentExcerpt: documentExcerpt ? documentExcerpt.slice(0, 2500) : null,
       preExtractedFacets: facets,
     },
     outputSchema: {
@@ -597,8 +830,8 @@ async function classifyWithAiProviders(
       contentProviderName: 'verified other explanation provider/source name or null',
       teachingMode: 'theory|practical|null',
       closestParentId: 'ID of the nearest relevant existing hierarchy node, or 0',
-      proposedSegments: [{ name: 'only one missing folder name', nodeType: 'year|term|block|subject|theory|practical|doctor|content_provider|document|slides|transcripts|summaries|mcq|books|audio|video|photo|links|general' }],
-      reason: 'Arabic explanation of why it matched or why a new section is needed',
+      proposedSegments: [{ name: 'only genuinely missing folder name', nodeType: 'year|term|block|subject|theory|practical|doctor|content_provider|document|slides|transcripts|summaries|mcq|books|audio|video|photo|links|general' }],
+      reason: 'Arabic explanation of why it matched an existing folder or what missing info/folder is needed',
     },
   });
 
@@ -612,9 +845,9 @@ async function classifyWithAiProviders(
           systemPrompt,
           fetchImpl: fetch,
           env: effectiveEnv,
-          timeoutMs: 20000,
+          timeoutMs: 30000,
           temperature: 0.1,
-          inlineImages: item.provider === 'google_gemini' ? inlineImages : null,
+          inlineMedia: item.provider === 'google_gemini' ? effectiveInlineMedia : null,
         });
         const latency = Date.now() - started;
         if (item.id) {
@@ -644,26 +877,27 @@ async function classifyWithAiProviders(
   const firstAttempt = await tryPool(pool);
   if (firstAttempt) return firstAttempt;
 
-  // Fallback: if all persisted models failed and we hadn't run discovery yet, discover once and retry new models
-  if (persistedPool.length > 0) {
+  // Fallback discovery if cached healthy models failed
+  if (persistedPool.length > 0 && !needsDiscovery) {
     const discovered = await Promise.allSettled([
       hasGemini ? discoverGeminiModels(fetch, effectiveEnv) : Promise.resolve([]),
-      !inlineImages?.length && hasGroq ? discoverGroqModels(fetch, effectiveEnv) : Promise.resolve([]),
-      !inlineImages?.length && hasOpenRouter ? discoverOpenrouterModels(fetch, effectiveEnv) : Promise.resolve([]),
+      !effectiveInlineMedia?.length && hasGroq ? discoverGroqModels(fetch, effectiveEnv) : Promise.resolve([]),
+      !effectiveInlineMedia?.length && hasOpenRouter ? discoverOpenrouterModels(fetch, effectiveEnv) : Promise.resolve([]),
     ]);
     const triedKeys = new Set(pool.map((m) => `${m.provider}|${m.model}|${m.endpoint || ''}`));
-    const fresh = [];
+    const freshRaw = [];
     for (const d of discovered) {
       if (d.status === 'fulfilled' && Array.isArray(d.value)) {
         for (const item of d.value) {
           if (isModelSuitableForMedbot(item) && !triedKeys.has(`${item.provider}|${item.model}|${item.endpoint || ''}`)) {
-            fresh.push(item);
+            freshRaw.push(item);
           }
         }
       }
     }
+    const fresh = rankAndDedupeProviderPool(freshRaw);
     if (fresh.length) {
-      return tryPool(fresh.slice(0, 4));
+      return tryPool(fresh.slice(0, 5));
     }
   }
   return null;
@@ -698,15 +932,15 @@ function extractInstructorName(text) {
     if (normalized) return normalized;
   }
   for (const line of source.split(/\r?\n/)) {
-    const startMatch = line.match(/^\s*(?:(?:دكتور|دكتورة|Dr\.?|Doctor)\s*[:：-]\s*|د\.\s*|د\s+)(.+)$/iu);
+    const startMatch = line.match(/^\s*(?:(?:دكتور|دكتورة|Dr\.?|Doctor)\s*[:：/\\-]?\s*|د\s*[./\\-]\s*|د\s+)(.+)$/iu);
     if (startMatch?.[1]) {
-      const candidate = startMatch[1].split(trailingDelimiter)[0].split(/[/|،,]+/)[0].trim();
+      const candidate = startMatch[1].split(trailingDelimiter)[0].split(/[|،,]+/)[0].trim();
       const normalized = normalizeInstructorName(candidate);
       if (normalized) return normalized;
     }
-    const inlineMatch = line.match(/(?:^|[\s،,-])(?:د\.\s*|Dr\.?\s+)([^\r\n]+)/iu);
+    const inlineMatch = line.match(/(?:^|[\s،,-])(?:د\s*[./\\-]\s*|Dr\s*[./\\-]\s*|Dr\.?\s+)([^\r\n]+)/iu);
     if (inlineMatch?.[1]) {
-      const candidate = inlineMatch[1].split(trailingDelimiter)[0].split(/[/|،,\n]+/)[0].trim();
+      const candidate = inlineMatch[1].split(trailingDelimiter)[0].split(/[|،,\n]+/)[0].trim();
       const words = candidate.split(/\s+/).filter(Boolean).slice(0, 4);
       const normalized = normalizeInstructorName(words.join(' '));
       if (normalized) return normalized;
@@ -814,35 +1048,43 @@ function normalizeAiExtractedFacets(baseFacets, aiResult, explicitSubject) {
   };
 }
 
-function validateAiCandidateFolderAgainstFacets(candidateNode, facets, detectedType) {
+function validateAiCandidateFolderAgainstFacets(candidateNode, facets, detectedType, tree = null) {
   if (!candidateNode || !isMediaCompatibleWithFolder(detectedType, candidateNode)) return false;
   const chain = candidateNode.chain || [];
   let hasSubject = false;
   let hasCategory = false;
+  let hasPresenter = false;
+  let lastRole = 'general';
 
   for (const seg of chain) {
-    const role = inferFolderSemanticRole(seg);
+    const role = inferFolderSemanticRole(seg, tree);
+    lastRole = role;
     if (role === 'year') {
       if (facets.level && doesFolderMatchFacet(seg, 'year', facets.level) <= 0) return false;
     } else if (role === 'term') {
       if (facets.term && doesFolderMatchFacet(seg, 'term', facets.term) <= 0) return false;
     } else if (role === 'block') {
-      if (facets.block && doesFolderMatchFacet(seg, 'block', facets.block) <= 0) return false;
+      if (facets.block && doesFolderMatchFacet(seg, 'block', facets.block) <= 0 && facets.blockExplicit) return false;
     } else if (role === 'subject') {
       hasSubject = true;
       if (facets.subject && doesFolderMatchFacet(seg, 'subject', facets.subject) <= 0) return false;
     } else if (role === 'theory' || role === 'practical') {
       if (facets.teachingMode && doesFolderMatchFacet(seg, facets.teachingMode, facets.teachingMode) <= 0) return false;
     } else if (role === 'doctor') {
+      hasPresenter = true;
       if (facets.instructorName && doesFolderMatchFacet(seg, 'doctor', facets.instructorName) <= 0) return false;
     } else if (role === 'content_provider') {
+      hasPresenter = true;
       if (facets.contentProviderName && doesFolderMatchFacet(seg, 'content_provider', facets.contentProviderName) <= 0) return false;
     } else if (role === 'category') {
       hasCategory = true;
       if (facets.sectionExplicit && doesFolderMatchFacet(seg, 'section', facets.section) <= 0) return false;
     }
   }
-  return hasSubject && hasCategory;
+  if (!hasSubject) return false;
+  if (hasCategory) return true;
+  if (candidateNode.isLeaf && ['doctor', 'content_provider', 'practical', 'theory'].includes(lastRole)) return true;
+  return Boolean(candidateNode.isLeaf && lastRole === 'general' && (hasPresenter || Number(candidateNode.fileCount || 0) > 0));
 }
 
 /**
@@ -940,9 +1182,10 @@ export async function classifyAcademicResource({
       }
     : resolveAcademicHierarchyFromTree(tree, facets, descriptor, { hintFolderId: effectiveHintFolderId });
 
-  // Phase 1b: Call AI providers ONLY for content facet identification / disambiguation
-  // when deterministic tree resolution did not yield an exact match (or is missing facets/ambiguous).
+  // Phase 1b: Call AI providers for content facet identification / disambiguation
+  // with full bot knowledge context (folders + sample files + topics + recent routes).
   let aiResult = null;
+  let knowledgeContext = null;
   let classificationSource = subjectConflict
     ? 'metadata_conflict_review'
     : resolution.status === 'exact_match'
@@ -950,16 +1193,17 @@ export async function classifyAcademicResource({
       : 'heuristic';
 
   if (!subjectConflict && resolution.status !== 'exact_match') {
+    knowledgeContext = await loadBotKnowledgeContext(db, tree);
     aiResult = await classifyWithAiProviders(db, env, {
       descriptor,
       tree,
       facets,
       documentExcerpt: '',
       batchContextText,
+      knowledgeContext,
     });
     if (aiResult) {
       facets = normalizeAiExtractedFacets(facets, aiResult, explicitSubject);
-      // Re-resolve strictly against the live DB tree using enriched facets!
       resolution = resolveAcademicHierarchyFromTree(tree, facets, descriptor, { hintFolderId });
       if (resolution.status === 'exact_match') {
         classificationSource = `ai_resolved:${aiResult.provider || 'model'}`;
@@ -972,7 +1216,7 @@ export async function classifyAcademicResource({
         const aiCandidate =
           tree.nodes.find((n) => n.id === Number(aiResult.matchedFolderId)) ||
           tree.byId.get(Number(aiResult.matchedFolderId));
-        if (validateAiCandidateFolderAgainstFacets(aiCandidate, facets, descriptor.detectedType)) {
+        if (validateAiCandidateFolderAgainstFacets(aiCandidate, facets, descriptor.detectedType, tree)) {
           resolution = {
             ...resolution,
             status: 'exact_match',
@@ -988,39 +1232,69 @@ export async function classifyAcademicResource({
     }
   }
 
-  // Step 6: Selective document / vision content inspection ONLY when still unresolved
+  // Step 6: Real File Content Inspection (PDF / OOXML / Text / Photo / Audio / Video <= 18 MB)
+  // ONLY when filename + caption + initial AI could not resolve uniquely.
   let inspectedContentExcerpt = '';
-  if (
+  const maxInspectBytes = 18 * 1024 * 1024;
+  const canInspectBinary =
     !subjectConflict &&
     resolution.status !== 'exact_match' &&
-    bot?.downloadFileText &&
     descriptor.fileId &&
-    ['doc', 'pdf', 'word', 'text'].includes(descriptor.detectedType) &&
-    (!descriptor.fileSize || descriptor.fileSize <= 2 * 1024 * 1024)
-  ) {
+    (!descriptor.fileSize || descriptor.fileSize <= maxInspectBytes) &&
+    ['doc', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'text', 'photo', 'audio', 'video'].includes(
+      descriptor.detectedType,
+    );
+
+  if (canInspectBinary && (bot?.downloadFileBytes || bot?.downloadFileText)) {
     try {
-      const rawContent = await bot.downloadFileText(descriptor.fileId);
-      const readable = extractPdfMetadataAndReadableText(rawContent);
-      if (readable.length >= 20) {
-        inspectedContentExcerpt = readable;
-        itemCorpus = `${itemCorpus}\n${readable}`;
-        facets = buildFacetsFromCorpus(itemCorpus, explicitSubject, batchContextText);
-        resolution = resolveAcademicHierarchyFromTree(tree, facets, descriptor, { hintFolderId: facets.subject ? null : effectiveHintFolderId });
+      let readable = '';
+      let inlineMedia = null;
+
+      if (bot.downloadFileBytes) {
+        const downloaded = await bot.downloadFileBytes(descriptor.fileId);
+        const rawBytes = downloaded?.bytes ?? downloaded;
+        if (rawBytes?.byteLength > 0) {
+          const parsed = await extractReadableContentFromBytes(rawBytes, descriptor);
+          readable = parsed.excerpt || '';
+          if (parsed.inlineMediaItem) inlineMedia = [parsed.inlineMediaItem];
+        }
+      } else if (
+        bot.downloadFileText &&
+        ['doc', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'text'].includes(descriptor.detectedType)
+      ) {
+        const rawContent = await bot.downloadFileText(descriptor.fileId);
+        readable = extractPdfMetadataAndReadableText(rawContent);
+      }
+
+      if (readable.length >= 20 || inlineMedia?.length) {
+        inspectedContentExcerpt = readable || `[${descriptor.detectedType}_multimodal_scan]`;
+        if (readable.length >= 20) {
+          itemCorpus = `${itemCorpus}\n${readable}`;
+          facets = buildFacetsFromCorpus(itemCorpus, explicitSubject, batchContextText);
+          resolution = resolveAcademicHierarchyFromTree(tree, facets, descriptor, {
+            hintFolderId: facets.subject ? null : effectiveHintFolderId,
+          });
+        }
 
         if (resolution.status === 'exact_match') {
           classificationSource = 'content_inspection_deterministic';
         } else {
+          if (!knowledgeContext) knowledgeContext = await loadBotKnowledgeContext(db, tree);
           const secondAi = await classifyWithAiProviders(db, env, {
             descriptor,
             tree,
             facets,
             documentExcerpt: readable,
             batchContextText,
+            knowledgeContext,
+            inlineMedia,
           });
           if (secondAi) {
             aiResult = secondAi;
             facets = normalizeAiExtractedFacets(facets, secondAi, explicitSubject);
-            resolution = resolveAcademicHierarchyFromTree(tree, facets, descriptor, { hintFolderId: facets.subject ? null : effectiveHintFolderId });
+            resolution = resolveAcademicHierarchyFromTree(tree, facets, descriptor, {
+              hintFolderId: facets.subject ? null : effectiveHintFolderId,
+            });
             if (resolution.status === 'exact_match') {
               classificationSource = `ai_content_inspection:${secondAi.provider || 'model'}`;
             } else if (
@@ -1030,14 +1304,14 @@ export async function classifyAcademicResource({
               tree.byId.has(Number(secondAi.matchedFolderId))
             ) {
               const aiCandidate = tree.nodes.find((n) => n.id === Number(secondAi.matchedFolderId));
-              if (validateAiCandidateFolderAgainstFacets(aiCandidate, facets, descriptor.detectedType)) {
+              if (validateAiCandidateFolderAgainstFacets(aiCandidate, facets, descriptor.detectedType, tree)) {
                 resolution = {
                   ...resolution,
                   status: 'exact_match',
                   matchedFolderId: aiCandidate.id,
                   matchedNode: aiCandidate,
                   closestParentId: aiCandidate.parentId || 0,
-                  confidence: Number(secondAi.confidence || 0.8),
+                  confidence: Number(secondAi.confidence || 0.82),
                   reason: `تطابق مؤكد مع القسم الموجود (${aiCandidate.fullPath})`,
                 };
                 classificationSource = `ai_content_inspection:${secondAi.provider || 'model'}`;
@@ -1047,60 +1321,7 @@ export async function classifyAcademicResource({
         }
       }
     } catch {
-      // Non-fatal in offline/test mode
-    }
-  } else if (
-    !subjectConflict &&
-    resolution.status !== 'exact_match' &&
-    descriptor.detectedType === 'photo' &&
-    bot?.downloadFileBytes &&
-    descriptor.fileId &&
-    (!descriptor.fileSize || descriptor.fileSize <= 4 * 1024 * 1024)
-  ) {
-    try {
-      const downloaded = await bot.downloadFileBytes(descriptor.fileId);
-      const rawBytes = downloaded?.bytes ?? downloaded;
-      const base64Data = bytesToBase64(rawBytes);
-      if (base64Data) {
-        const visionAi = await classifyWithAiProviders(db, env, {
-          descriptor,
-          tree,
-          facets,
-          documentExcerpt: '',
-          batchContextText,
-          inlineImages: [{ mimeType: descriptor.mimeType || 'image/jpeg', base64Data }],
-        });
-        if (visionAi) {
-          aiResult = visionAi;
-          inspectedContentExcerpt = '[vision_scan]';
-          facets = normalizeAiExtractedFacets(facets, visionAi, explicitSubject);
-          resolution = resolveAcademicHierarchyFromTree(tree, facets, descriptor, { hintFolderId });
-          if (resolution.status === 'exact_match') {
-            classificationSource = `ai_vision:${visionAi.provider || 'model'}`;
-          } else if (
-            resolution.status !== 'ambiguous' &&
-            visionAi.matchedFolderId &&
-            Number(visionAi.confidence || 0) >= AUTO_INSERT_CONFIDENCE_THRESHOLD &&
-            tree.byId.has(Number(visionAi.matchedFolderId))
-          ) {
-            const aiCandidate = tree.nodes.find((n) => n.id === Number(visionAi.matchedFolderId));
-            if (validateAiCandidateFolderAgainstFacets(aiCandidate, facets, descriptor.detectedType)) {
-              resolution = {
-                ...resolution,
-                status: 'exact_match',
-                matchedFolderId: aiCandidate.id,
-                matchedNode: aiCandidate,
-                closestParentId: aiCandidate.parentId || 0,
-                confidence: Number(visionAi.confidence || 0.82),
-                reason: `تطابق مؤكد مع القسم الموجود (${aiCandidate.fullPath})`,
-              };
-              classificationSource = `ai_vision:${visionAi.provider || 'model'}`;
-            }
-          }
-        }
-      }
-    } catch {
-      // Non-fatal in offline/test mode
+      // Non-fatal if Telegram rejects files >20MB or in offline mode
     }
   }
 
@@ -1189,8 +1410,14 @@ export async function classifyAcademicResource({
   const hasStudyLevelContext = Boolean(mergedFacets.level);
   const hasTermContext = Boolean(mergedFacets.term);
   const hasSubjectContext = Boolean(mergedFacets.subject);
-  const hasTeachingMode = Boolean(mergedFacets.teachingMode);
-  const hasPresenter = Boolean(mergedFacets.instructorName || mergedFacets.contentProviderName);
+  const isGlobalRefNoPresenter =
+    isGlobalReferenceResource(itemCorpus, mergedFacets) &&
+    String(mergedFacets.sectionNodeType || '').toLowerCase() === 'books' &&
+    !mergedFacets.teachingMode &&
+    !mergedFacets.instructorName &&
+    !mergedFacets.contentProviderName;
+  const hasTeachingMode = Boolean(mergedFacets.teachingMode) || isGlobalRefNoPresenter;
+  const hasPresenter = Boolean(mergedFacets.instructorName || mergedFacets.contentProviderName) || isGlobalRefNoPresenter;
 
   const proposedSegments =
     subjectConflict ||

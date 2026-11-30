@@ -183,7 +183,7 @@ export const BILINGUAL_ACADEMIC_LEXICON = {
     { canonical: 'كراسات ومذكرات العملي', nodeType: 'document', terms: ['معمل', 'مختبر', 'سيميوليشن', 'كراسة عملي', 'ملزمة عملي', 'laboratory manual', 'lab manual', 'osce', 'ospe'] },
     { canonical: 'ملخصات', nodeType: 'summaries', terms: ['ملخص', 'ملخصات', 'تحديد', 'تحديدات', 'مراجعة', 'شيت', 'شيتات', 'دفتر', 'summary', 'summaries', 'notes', 'review', 'handout', 'sheet'] },
     { canonical: 'بنوك أسئلة واختبارات', nodeType: 'mcq', terms: ['اسئلة', 'بنك اسئلة', 'بنوك اسئلة', 'بنوك اسئلة واختبارات', 'بنوك', 'امتحان', 'امتحانات', 'اختبار', 'اختبارات', 'تجميعات', 'كويز', 'mcq', 'mcqs', 'quiz', 'exam', 'exams', 'past papers', 'questions', 'qbank'] },
-    { canonical: 'مراجع وكتب', nodeType: 'books', terms: ['كتاب', 'كتب', 'مرجع', 'مراجع', 'مراجع وكتب', 'مراجع عالمية', 'مراجع خارجية', 'اطلس', 'book', 'books', 'textbook', 'reference', 'references', 'atlas'] },
+    { canonical: 'مراجع وكتب', nodeType: 'books', terms: ['كتاب', 'كتب', 'مرجع', 'مراجع', 'مراجع وكتب', 'مراجع عالمية', 'مراجع خارجية', 'اطلس', 'book', 'books', 'textbook', 'textbooks', 'reference', 'references', 'international references', 'handbook', 'atlas'] },
     { canonical: 'تسجيلات صوتية', nodeType: 'audio', terms: ['تسجيل', 'تسجيلات', 'تسجيلات صوتية', 'صوت', 'صوتيات', 'ريكورد', 'audio', 'recording', 'recordings', 'voice', 'podcast'] },
     { canonical: 'فيديوهات', nodeType: 'video', terms: ['فيديو', 'فيديوهات', 'فيديوهات تعليمية', 'شرح فيديو', 'مرئي', 'video', 'videos', 'watch', 'mp4'] },
     { canonical: 'صور وفلاشات', nodeType: 'photo', terms: ['صورة', 'صور', 'صور وفلاشات', 'انفوجرافيك', 'مخطط', 'image', 'images', 'photo', 'photos', 'diagram', 'figure', 'flashcards'] },
@@ -242,7 +242,7 @@ export function normalizeInstructorName(value) {
   if (!clean) return null;
   for (let i = 0; i < 4; i++) {
     const next = clean
-      .replace(/^(?:(?:الدكتور|الدكتورة|دكتور|دكتورة|doctor|dr\.?|professor|prof\.?)\s+|د\.\s*|د\s+)/i, '')
+      .replace(/^(?:(?:الدكتور|الدكتورة|دكتور|دكتورة|doctor|dr\s*[./\\-]?|professor|prof\s*[./\\-]?)\s*|د\s*[./\\-]\s*|د\s+)/i, '')
       .trim();
     if (next === clean) break;
     clean = next;
@@ -323,26 +323,35 @@ export function inferFolderSemanticRole(node, tree = null) {
   }
 
   // Fallback for folders created manually with `node_type = 'general'`
-  const nameCorpus = [node?.name, node?.keywords].filter(Boolean).join(' ');
+  const rawName = String(node?.name || '').trim();
+  const nameCorpus = [rawName, node?.keywords].filter(Boolean).join(' ');
   const normName = normalizeAcademicToken(nameCorpus);
   if (!normName) return 'general';
 
   if (canonicalizeFacetEntry('levels', nameCorpus)) return 'year';
   if (canonicalizeFacetEntry('terms', nameCorpus)) return 'term';
-  if (normalizeTeachingMode(node?.name)) return normalizeTeachingMode(node?.name);
-  if (/^(?:د\.|دكتور|دكتورة|dr\.?|doctor\b|prof\.?)/i.test(String(node?.name || '').trim())) {
+  if (/^(?:د\s*[./\\-]|د\s+|دكتور|دكتورة|dr\s*[./\\-]|dr\b|doctor\b|prof\b)/i.test(rawName)) {
     return 'doctor';
   }
-  if (/^(?:مقدم\s*الشروحات|مقدم\s*الشرح|اللجنة\s*العلمية)/i.test(String(node?.name || '').trim())) {
+  if (/^(?:مقدم\s*الشروحات|مقدم\s*الشرح|اللجنة\s*العلمية)/i.test(rawName)) {
     return 'content_provider';
   }
+  // Check category before block/subject so folders like "فيديوهات CVS" or "مراجع عالمية"
+  // classify as category unless they explicitly declare a block ("CVS BLOCK", "بلوك ...").
+  if (
+    canonicalizeFacetEntry('sections', nameCorpus) &&
+    !/(?:^|\s)(?:بلوك|block)(?=\s|$)/i.test(normName)
+  ) {
+    return 'category';
+  }
+  const teachingMode = normalizeTeachingMode(rawName);
+  if (teachingMode) return teachingMode;
   if (
     canonicalizeFacetEntry('blocks', nameCorpus) ||
     /(?:^|\s)(?:بلوك|block)(?=\s|$)/i.test(normName)
   ) {
     return 'block';
   }
-  if (canonicalizeFacetEntry('sections', nameCorpus)) return 'category';
   if (canonicalizeFacetEntry('subjects', nameCorpus)) return 'subject';
 
   // Positional inference from parent/children if tree context is available
@@ -494,10 +503,21 @@ export function isMediaCompatibleWithFolder(detectedType, node) {
     /صوت|صوتيات|تسجيلات صوتية/.test(normalizedLeaf) ||
     ['audio', 'recordings'].includes(leafType);
 
+  const isDocumentLike = ['pdf', 'word', 'doc', 'powerpoint', 'spreadsheet', 'text'].includes(dtype);
+
   if (dtype === 'video' && (isBookOrReferenceFolder || isAudioOnlyFolder)) return false;
   if (dtype === 'audio' && (isBookOrReferenceFolder || isVideoOnlyFolder)) return false;
   if (dtype === 'photo' && (isBookOrReferenceFolder || isAudioOnlyFolder || isVideoOnlyFolder)) return false;
+  if (isDocumentLike && (isAudioOnlyFolder || isVideoOnlyFolder)) return false;
   return true;
+}
+
+export function isGlobalReferenceResource(text = '', facets = {}) {
+  if (String(facets?.sectionNodeType || '').toLowerCase() === 'books') return true;
+  const raw = String(text || '');
+  return /(?:مرجع|مراجع|كتاب|أطلس|اطلس|robbins|robbin|essential\s+pathology|guyton|hall|gray'?s\s+anatomy|first\s+aid|pathoma|sketchy|netter|snell|katzung|lippincott|harrison|davidson|langman|junqueira|kumar|atlas|textbook|edition)/i.test(
+    raw,
+  );
 }
 
 /**
@@ -532,7 +552,7 @@ export function extractBilingualAcademicFacets(combinedText, detectedType = 'doc
   );
   const subjectMatch = findFacet(BILINGUAL_ACADEMIC_LEXICON.subjects);
   let sectionMatch = findFacet(BILINGUAL_ACADEMIC_LEXICON.sections);
-  const sectionExplicit = Boolean(sectionMatch);
+  let sectionExplicit = Boolean(sectionMatch);
 
   if (!sectionMatch) {
     if (detectedType === 'audio') {
@@ -545,6 +565,9 @@ export function extractBilingualAcademicFacets(combinedText, detectedType = 'doc
       sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'slides');
     } else if (detectedType === 'link') {
       sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'links');
+    } else if (['pdf', 'word', 'doc'].includes(detectedType) && isGlobalReferenceResource(combinedText)) {
+      sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.nodeType === 'books');
+      sectionExplicit = true;
     } else if (detectedType === 'pdf' || detectedType === 'word' || detectedType === 'doc') {
       sectionMatch = BILINGUAL_ACADEMIC_LEXICON.sections.find((s) => s.canonical === 'محاضرات');
     }
@@ -657,19 +680,25 @@ export function buildMissingSegmentsFromParent(tree, closestParentId, facets = {
     const canonSubject = canonicalizeFacetEntry('subjects', facets.subject)?.canonical || facets.subject;
     missing.push({ name: canonSubject, nodeType: 'subject' });
   }
-  if (facets.teachingMode && !chainRoles.mode) {
+  const globalRefNoPresenter =
+    isGlobalReferenceResource(facets.section || '', facets) &&
+    !facets.teachingMode &&
+    !facets.instructorName &&
+    !facets.contentProviderName;
+
+  if (!globalRefNoPresenter && facets.teachingMode && !chainRoles.mode) {
     missing.push({
       name: facets.teachingMode === 'practical' ? 'العملي' : 'النظري',
       nodeType: facets.teachingMode,
     });
   }
-  if (facets.instructorName && !chainRoles.doctor) {
+  if (!globalRefNoPresenter && facets.instructorName && !chainRoles.doctor) {
     missing.push({
       name: normalizeInstructorName(facets.instructorName) || facets.instructorName,
       nodeType: 'doctor',
     });
   }
-  if (facets.contentProviderName && !chainRoles.content_provider) {
+  if (!globalRefNoPresenter && facets.contentProviderName && !chainRoles.content_provider) {
     const cp = normalizeContentProviderName(facets.contentProviderName) || facets.contentProviderName;
     missing.push({
       name: `مقدم الشروحات - ${cp}`,
@@ -734,21 +763,52 @@ export function resolveAcademicHierarchyFromTree(
     };
   }
 
-  // Step A: Scan all complete academic leaf candidates (`Year -> Term -> [Block] -> Subject -> Mode -> Presenter -> Category`)
+  // Step A: Scan ALL academic leaf/destination folders beneath a Subject.
+  // Supports BOTH full 7-level paths AND real-world compact paths (e.g.
+  // `Subject -> مراجع عالمية`, `Subject -> فيديوهات CVS`, `Subject -> د/ امين عقبة`,
+  // `Subject -> قسم العملي Patho.CVS`) without breaking parent/mode/doctor isolation.
   const candidates = [];
+  const docLikeTypes = new Set(['pdf', 'word', 'doc', 'powerpoint']);
+
   for (const node of tree.nodes) {
     if (!isMediaCompatibleWithFolder(detectedType, node)) continue;
 
     const roles = getChainRoles(node, tree);
-    // Require complete canonical spine in existing DB path
-    if (!roles.year || !roles.term || !roles.subject || !roles.mode || (!roles.doctor && !roles.content_provider) || !roles.category) {
+    if (!roles.subject) continue;
+
+    const lastSeg = node.chain[node.chain.length - 1];
+    const lastRole = lastSeg ? inferFolderSemanticRole(lastSeg, tree) : 'general';
+    const isLeafNode = Boolean(node.isLeaf);
+
+    // Determine whether this node represents a genuine destination folder
+    let depthKind = 0; // 4=full category, 3=compact category, 2=flat doctor/provider leaf, 1=flat mode leaf
+    if (roles.category && lastSeg?.id === roles.category.id && (isLeafNode || !node.childrenIds?.length)) {
+      depthKind = roles.mode && (roles.doctor || roles.content_provider) ? 4 : 3;
+    } else if ((roles.doctor || roles.content_provider) && lastSeg?.id === (roles.doctor?.id || roles.content_provider?.id) && isLeafNode) {
+      const compactPresenterWithoutMode =
+        !roles.mode &&
+        (!facets.sectionExplicit ||
+          Boolean(facets.instructorName || facets.contentProviderName) ||
+          ['document', 'slides', 'summaries', 'transcripts'].includes(String(facets.sectionNodeType || '').toLowerCase()));
+      if (Number(node.fileCount || 0) > 0 || compactPresenterWithoutMode) {
+        depthKind = 2;
+      } else {
+        continue;
+      }
+    } else if (roles.mode && lastSeg?.id === roles.mode.id && isLeafNode && !facets.instructorName && !facets.contentProviderName) {
+      // Flat Subject -> Practical/Theory leaf (e.g. `قسم العملي Patho.CVS`) with no child doctor/category structure
+      depthKind = 1;
+    } else if (
+      lastRole === 'general' &&
+      isLeafNode &&
+      (roles.doctor || roles.content_provider || Number(node.fileCount || 0) > 0)
+    ) {
+      depthKind = 3;
+    } else {
       continue;
     }
-    // Must end at a category folder (or be leaf category)
-    const lastSeg = node.chain[node.chain.length - 1];
-    if (lastSeg?.id !== roles.category.id) continue;
 
-    let score = 0;
+    let score = depthKind * 4;
     let contradicted = false;
 
     const checkFacet = (role, facetVal, weight, requiredIfPresent = true) => {
@@ -767,46 +827,95 @@ export function resolveAcademicHierarchyFromTree(
       return true;
     };
 
-    checkFacet('year', facets.level, 3);
-    checkFacet('term', facets.term, 3);
+    checkFacet('year', facets.level, 3, Boolean(roles.year));
+    if (facets.level && !roles.year) contradicted = true;
+    checkFacet('term', facets.term, 3, Boolean(roles.term));
+    if (facets.term && !roles.term) contradicted = true;
+
     if (facets.block) {
       if (roles.block) {
-        checkFacet('block', facets.block, 2.5, true);
+        const blkScore = doesFolderMatchFacet(roles.block, 'block', facets.block);
+        if (blkScore > 0) {
+          score += blkScore * 2.5;
+        } else if (facets.blockExplicit) {
+          contradicted = true;
+        }
       } else if (facets.blockExplicit) {
         contradicted = true;
       }
     }
+
     checkFacet('subject', facets.subject, 4);
+
     if (facets.teachingMode) {
-      const modeScore = doesFolderMatchFacet(roles.mode, facets.teachingMode, facets.teachingMode);
-      if (modeScore <= 0) contradicted = true;
-      else score += modeScore * 2.5;
-    }
-    if (facets.instructorName) {
-      if (!roles.doctor || doesFolderMatchFacet(roles.doctor, 'doctor', facets.instructorName) <= 0) {
-        contradicted = true;
-      } else {
-        score += doesFolderMatchFacet(roles.doctor, 'doctor', facets.instructorName) * 2.5;
+      if (roles.mode) {
+        const modeScore = doesFolderMatchFacet(roles.mode, facets.teachingMode, facets.teachingMode);
+        if (modeScore <= 0) contradicted = true;
+        else score += modeScore * 2.5;
+      } else if (depthKind < 3 || !['books', 'photo'].includes(String(roles.category?.nodeType || '').toLowerCase())) {
+        // If user explicitly requested النظري/العملي, only a category like `مراجع عالمية` (books) bypasses mode;
+        // ordinary lectures must not silently drop into a Subject-level folder if Subject also has mode branches.
+        const subjectNode = roles.subject;
+        const subjectHasModeBranches = tree.nodes.some(
+          (c) => Number(c.parentId) === Number(subjectNode.id) && ['theory', 'practical'].includes(inferFolderSemanticRole(c, tree)),
+        );
+        if (subjectHasModeBranches) contradicted = true;
       }
     }
-    if (facets.contentProviderName) {
-      if (!roles.content_provider || doesFolderMatchFacet(roles.content_provider, 'content_provider', facets.contentProviderName) <= 0) {
-        contradicted = true;
+
+    if (facets.instructorName) {
+      if (roles.doctor) {
+        const docScore = doesFolderMatchFacet(roles.doctor, 'doctor', facets.instructorName);
+        if (docScore <= 0) contradicted = true;
+        else score += docScore * 2.5;
       } else {
-        score += doesFolderMatchFacet(roles.content_provider, 'content_provider', facets.contentProviderName) * 2.5;
+        contradicted = true;
+      }
+    }
+
+    if (facets.contentProviderName) {
+      if (roles.content_provider) {
+        const cpScore = doesFolderMatchFacet(roles.content_provider, 'content_provider', facets.contentProviderName);
+        if (cpScore <= 0) contradicted = true;
+        else score += cpScore * 2.5;
+      } else {
+        contradicted = true;
       }
     }
 
     // Category check
-    if (facets.section) {
+    if (roles.category && facets.section) {
       const secScore = doesFolderMatchFacet(roles.category, 'section', facets.section);
       const storageNodeTypeMatches =
         !facets.sectionExplicit &&
         String(roles.category.nodeType || '').toLowerCase() === String(facets.sectionNodeType || '').toLowerCase();
       if (secScore <= 0 && !storageNodeTypeMatches) {
-        contradicted = true;
+        // Check if incoming type is generic doc/pdf and target is explicit `books` when global ref wasn't flagged, vs clear mismatch
+        if (facets.sectionExplicit) {
+          contradicted = true;
+        } else if (docLikeTypes.has(detectedType) && String(roles.category.nodeType || '').toLowerCase() === 'document') {
+          score += 5;
+        } else {
+          contradicted = true;
+        }
       } else {
         score += (secScore > 0 ? secScore : 6) * 2;
+      }
+    } else if (!roles.category && facets.sectionExplicit) {
+      // User explicitly asked for e.g. `تسجيلات صوتية` or `مراجع وكتب` (`sectionExplicit`), whereas node is `doctor` or `practical` leaf
+      const leafMode = lastRole;
+      const explicitSecEntry = canonicalizeFacetEntry('sections', facets.section);
+      const explicitSecType = String(explicitSecEntry?.nodeType || facets.sectionNodeType || '').toLowerCase();
+      const isPracticalMemoInPracticalFolder = leafMode === 'practical' && explicitSecType === 'document';
+      const isPresenterAcceptingStandardDocs =
+        depthKind === 2 &&
+        Boolean(
+          facets.instructorName ||
+            facets.contentProviderName ||
+            ['document', 'slides', 'summaries', 'transcripts'].includes(explicitSecType),
+        );
+      if (!isPracticalMemoInPracticalFolder && !isPresenterAcceptingStandardDocs) {
+        contradicted = true;
       }
     }
 
@@ -819,7 +928,7 @@ export function resolveAcademicHierarchyFromTree(
 
     if (hintMatched) score += 8;
 
-    candidates.push({ node, roles, score });
+    candidates.push({ node, roles, score, depthKind });
   }
 
   if (candidates.length === 1) {
@@ -831,13 +940,12 @@ export function resolveAcademicHierarchyFromTree(
       matchedNode: win.node,
       closestParentId: win.node.parentId || 0,
       closestParentNode: win.node.parentId ? tree.byId.get(win.node.parentId) || null : null,
-      confidence: Math.min(0.98, Math.max(0.84, Number((win.score / 120).toFixed(2)) || 0.9)),
+      confidence: Math.min(0.98, Math.max(0.84, Number((win.score / 100).toFixed(2)) || 0.9)),
       reason: `تطابق مؤكد مع القسم الموجود (${win.node.fullPath})`,
     };
   }
 
   if (candidates.length > 1) {
-    // Check if hintFolderId uniquely selects one among identical scores OR if top score strictly dominates (e.g., exact doctor name vs partial)
     candidates.sort((a, b) => b.score - a.score);
     if (hintFolderId) {
       const hinted = candidates.filter((c) => c.node.id === Number(hintFolderId));
@@ -853,6 +961,23 @@ export function resolveAcademicHierarchyFromTree(
           reason: `تطابق مؤكد مع القسم الموجود (${hinted[0].node.fullPath})`,
         };
       }
+    }
+    // If top candidate is an ancestor/branch of a single more-specific descendant with identical facets, prefer the deeper exact category
+    if (
+      candidates[0].depthKind > candidates[1].depthKind &&
+      candidates[0].score - candidates[1].score >= 8
+    ) {
+      const win = candidates[0];
+      return {
+        ...baseResult,
+        status: 'exact_match',
+        matchedFolderId: win.node.id,
+        matchedNode: win.node,
+        closestParentId: win.node.parentId || 0,
+        closestParentNode: win.node.parentId ? tree.byId.get(win.node.parentId) || null : null,
+        confidence: Math.min(0.96, Math.max(0.84, Number((win.score / 100).toFixed(2)) || 0.88)),
+        reason: `تطابق مؤكد مع القسم الموجود (${win.node.fullPath})`,
+      };
     }
     return {
       ...baseResult,
@@ -896,163 +1021,235 @@ export function resolveAcademicHierarchyFromTree(
     reason: msg,
   });
 
-  // 1. Year tier (under root 0)
+  // 1. Year tier (under root 0), with unique-Subject anchoring fallback when Year is omitted
+  let anchorSubjectFromUniqueTreeMatch = null;
   if (!facets.level) {
-    return abortMissingFacet(
-      'level',
-      'لم يتم تحديد المستوى الدراسي. أدخل اسم المستوى أولاً أو اختر مساراً موجوداً تحت مستوى صحيح.',
-    );
-  }
-  const matchedYears = findMatchingChildren(tree, 0, 'year', facets.level);
-  if (matchedYears.length > 1) {
-    return abortAmbiguous(
-      'year',
-      matchedYears,
-      `تطابقت أكثر من عقدة للمستوى الدراسي (${matchedYears.map((n) => n.name).join(' ، ')})؛ يلزم التحديد.`,
-    );
-  }
-  if (matchedYears.length === 0) {
-    return {
-      ...baseResult,
-      status: 'missing_nodes',
-      closestParentId: 0,
-      missingSegments: buildMissingSegmentsFromParent(tree, 0, facets),
-    };
-  }
-  currentParentNode = matchedYears[0];
-  currentParentId = currentParentNode.id;
-
-  // 2. Term tier (under resolved Year)
-  let termNode = null;
-  if (facets.term) {
-    const matchedTerms = findMatchingChildren(tree, currentParentId, 'term', facets.term);
-    if (matchedTerms.length > 1) {
-      return abortAmbiguous(
-        'term',
-        matchedTerms,
-        `تطابق أكثر من فصل دراسي تحت ${currentParentNode.name}؛ يلزم التحديد.`,
-      );
-    }
-    if (matchedTerms.length === 0) {
-      // Genuine missing term under matched Year
-      const missingFacetsAfter = [];
-      if (!facets.subject) missingFacetsAfter.push('subject');
-      if (!facets.teachingMode) missingFacetsAfter.push('teachingMode');
-      if (!facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
-      return {
-        ...baseResult,
-        status: missingFacetsAfter.length ? 'missing_facets' : 'missing_nodes',
-        closestParentId: currentParentId,
-        closestParentNode: currentParentNode,
-        missingFacets: missingFacetsAfter,
-        missingSegments: missingFacetsAfter.length ? [] : buildMissingSegmentsFromParent(tree, currentParentId, facets),
-      };
-    }
-    termNode = matchedTerms[0];
-  } else {
-    // If term was omitted, check if `subject` exists uniquely under ONE term (and optional block) of this Year
     if (facets.subject) {
-      const yearSubjHits = [];
-      const yearChildren = tree.nodes.filter((n) => Number(n.parentId) === currentParentId);
-      for (const tc of yearChildren) {
-        if (inferFolderSemanticRole(tc, tree) !== 'term') continue;
-        if (facets.block) {
-          const blkHits = findMatchingChildren(tree, tc.id, 'block', facets.block);
-          for (const b of blkHits) {
-            for (const s of findMatchingChildren(tree, b.id, 'subject', facets.subject)) {
-              yearSubjHits.push({ term: tc, parentForSubj: b, subject: s });
-            }
-          }
-        } else {
-          for (const s of findMatchingChildren(tree, tc.id, 'subject', facets.subject)) {
-            yearSubjHits.push({ term: tc, parentForSubj: tc, subject: s });
-          }
-          const blocksUnderTerm = tree.nodes.filter(
-            (n) => Number(n.parentId) === tc.id && inferFolderSemanticRole(n, tree) === 'block',
-          );
-          for (const b of blocksUnderTerm) {
-            for (const s of findMatchingChildren(tree, b.id, 'subject', facets.subject)) {
-              yearSubjHits.push({ term: tc, parentForSubj: b, subject: s });
-            }
-          }
+      const allSubjectMatches = tree.nodes.filter((n) => {
+        if (inferFolderSemanticRole(n, tree) !== 'subject') return false;
+        if (doesFolderMatchFacet(n, 'subject', facets.subject) <= 0) return false;
+        const r = getChainRoles(n, tree);
+        if (facets.term && r.term && doesFolderMatchFacet(r.term, 'term', facets.term) <= 0) return false;
+        if (facets.blockExplicit && facets.block) {
+          if (!r.block || doesFolderMatchFacet(r.block, 'block', facets.block) <= 0) return false;
         }
-      }
-      if (yearSubjHits.length === 1) {
-        termNode = yearSubjHits[0].term;
-      } else if (yearSubjHits.length > 1) {
+        return true;
+      });
+      if (allSubjectMatches.length === 1) {
+        anchorSubjectFromUniqueTreeMatch = allSubjectMatches[0];
+      } else if (allSubjectMatches.length > 1) {
         return abortAmbiguous(
-          'term',
-          yearSubjHits.map((h) => h.subject),
-          `توجد المادة في أكثر من فصل/بلوك تحت ${currentParentNode.name} (${yearSubjHits.map((h) => h.subject.fullPath).join(' | ')})؛ يلزم تحديد الفصل أو الوجهة.`,
+          'year',
+          allSubjectMatches,
+          `توجد المادة (${facets.subject}) في أكثر من مسار (${allSubjectMatches.slice(0, 3).map((n) => n.fullPath).join(' | ')})؛ حدد المستوى الدراسي أو الوجهة.`,
         );
       }
     }
-    if (!termNode) {
+    if (!anchorSubjectFromUniqueTreeMatch) {
       return abortMissingFacet(
-        'term',
-        'لم يتم تحديد الترم. اختر الفصل الأول أو الفصل الثاني قبل إنشاء المسار أو إدراج الملف.',
+        'level',
+        'لم يتم تحديد المستوى الدراسي. أدخل اسم المستوى أولاً أو اختر مساراً موجوداً تحت مستوى صحيح.',
       );
     }
   }
 
-  currentParentNode = termNode;
-  currentParentId = termNode.id;
+  let currentYearParentNode = null;
+  let subjectNode = null;
+  if (anchorSubjectFromUniqueTreeMatch) {
+    subjectNode = anchorSubjectFromUniqueTreeMatch;
+    currentParentNode = subjectNode;
+    currentParentId = subjectNode.id;
+  } else {
+    const matchedYears = findMatchingChildren(tree, 0, 'year', facets.level);
+    if (matchedYears.length > 1) {
+      return abortAmbiguous(
+        'year',
+        matchedYears,
+        `تطابقت أكثر من عقدة للمستوى الدراسي (${matchedYears.map((n) => n.name).join(' ، ')})؛ يلزم التحديد.`,
+      );
+    }
+    if (matchedYears.length === 0) {
+      return {
+        ...baseResult,
+        status: 'missing_nodes',
+        closestParentId: 0,
+        missingSegments: buildMissingSegmentsFromParent(tree, 0, facets),
+      };
+    }
+    currentYearParentNode = matchedYears[0];
+    currentParentNode = currentYearParentNode;
+    currentParentId = currentYearParentNode.id;
 
-  // 3 & 4. Optional Block + Subject tier (under resolved Term)
-  if (!facets.subject) {
-    // Check if block exists so we anchor even deeper if block was provided
+    // 2. Term tier (under resolved Year)
+    let termNode = null;
+    if (facets.term) {
+      const matchedTerms = findMatchingChildren(tree, currentParentId, 'term', facets.term);
+      if (matchedTerms.length > 1) {
+        return abortAmbiguous(
+          'term',
+          matchedTerms,
+          `تطابق أكثر من فصل دراسي تحت ${currentParentNode.name}؛ يلزم التحديد.`,
+        );
+      }
+      if (matchedTerms.length === 0) {
+        const isGlobalRefNoPresenter =
+          isGlobalReferenceResource(facets.section || '', facets) &&
+          !facets.teachingMode &&
+          !facets.instructorName &&
+          !facets.contentProviderName;
+        const missingFacetsAfter = [];
+        if (!facets.subject) missingFacetsAfter.push('subject');
+        if (!isGlobalRefNoPresenter && !facets.teachingMode) missingFacetsAfter.push('teachingMode');
+        if (!isGlobalRefNoPresenter && !facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
+        return {
+          ...baseResult,
+          status: missingFacetsAfter.length ? 'missing_facets' : 'missing_nodes',
+          closestParentId: currentParentId,
+          closestParentNode: currentParentNode,
+          missingFacets: missingFacetsAfter,
+          missingSegments: missingFacetsAfter.length ? [] : buildMissingSegmentsFromParent(tree, currentParentId, facets),
+        };
+      }
+      termNode = matchedTerms[0];
+    } else {
+      // If term was omitted, check if `subject` exists uniquely under ONE term (and optional block) of this Year
+      if (facets.subject) {
+        const yearSubjHits = [];
+        const yearChildren = tree.nodes.filter((n) => Number(n.parentId) === currentParentId);
+        for (const tc of yearChildren) {
+          if (inferFolderSemanticRole(tc, tree) !== 'term') continue;
+          if (facets.block) {
+            const blkHits = findMatchingChildren(tree, tc.id, 'block', facets.block);
+            for (const b of blkHits) {
+              for (const s of findMatchingChildren(tree, b.id, 'subject', facets.subject)) {
+                yearSubjHits.push({ term: tc, parentForSubj: b, subject: s });
+              }
+            }
+          } else {
+            for (const s of findMatchingChildren(tree, tc.id, 'subject', facets.subject)) {
+              yearSubjHits.push({ term: tc, parentForSubj: tc, subject: s });
+            }
+            const blocksUnderTerm = tree.nodes.filter(
+              (n) => Number(n.parentId) === tc.id && inferFolderSemanticRole(n, tree) === 'block',
+            );
+            for (const b of blocksUnderTerm) {
+              for (const s of findMatchingChildren(tree, b.id, 'subject', facets.subject)) {
+                yearSubjHits.push({ term: tc, parentForSubj: b, subject: s });
+              }
+            }
+          }
+        }
+        if (yearSubjHits.length === 1) {
+          termNode = yearSubjHits[0].term;
+        } else if (yearSubjHits.length > 1) {
+          return abortAmbiguous(
+            'term',
+            yearSubjHits.map((h) => h.subject),
+            `توجد المادة في أكثر من فصل/بلوك تحت ${currentParentNode.name} (${yearSubjHits.map((h) => h.subject.fullPath).join(' | ')})؛ يلزم تحديد الفصل أو الوجهة.`,
+          );
+        }
+      }
+      if (!termNode) {
+        return abortMissingFacet(
+          'term',
+          'لم يتم تحديد الترم. اختر الفصل الأول أو الفصل الثاني قبل إنشاء المسار أو إدراج الملف.',
+        );
+      }
+    }
+
+    currentParentNode = termNode;
+    currentParentId = termNode.id;
+
+    // 3 & 4. Optional Block + Subject tier (under resolved Term)
+    if (!facets.subject) {
+      if (facets.block) {
+        const matchedBlocks = findMatchingChildren(tree, currentParentId, 'block', facets.block);
+        if (matchedBlocks.length === 1) {
+          currentParentNode = matchedBlocks[0];
+          currentParentId = currentParentNode.id;
+        }
+      }
+      return abortMissingFacet(
+        'subject',
+        'لم يتمكن النموذج من تحديد المادة أو الوصول إلى مجلد مادة مؤكد. أدخل اسم المادة أولاً أو اختر وجهة موجودة؛ لن يتم إنشاء مسار تخميني.',
+      );
+    }
+
+    const isGlobalRefNoPresenter =
+      isGlobalReferenceResource(facets.section || '', facets) &&
+      !facets.teachingMode &&
+      !facets.instructorName &&
+      !facets.contentProviderName;
+
     if (facets.block) {
       const matchedBlocks = findMatchingChildren(tree, currentParentId, 'block', facets.block);
-      if (matchedBlocks.length === 1) {
+      if (matchedBlocks.length > 1) {
+        return abortAmbiguous('block', matchedBlocks, `تطابق أكثر من بلوك تحت ${currentParentNode.name}.`);
+      }
+      if (matchedBlocks.length === 0) {
+        const directLongitudinal = !facets.blockExplicit
+          ? findMatchingChildren(tree, currentParentId, 'subject', facets.subject)
+          : [];
+        if (directLongitudinal.length === 1) {
+          subjectNode = directLongitudinal[0];
+        } else {
+          const missingFacetsAfter = [];
+          if (!isGlobalRefNoPresenter && !facets.teachingMode) missingFacetsAfter.push('teachingMode');
+          if (!isGlobalRefNoPresenter && !facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
+          return {
+            ...baseResult,
+            status: missingFacetsAfter.length ? 'missing_facets' : 'missing_nodes',
+            closestParentId: currentParentId,
+            closestParentNode: currentParentNode,
+            missingFacets: missingFacetsAfter,
+            missingSegments: missingFacetsAfter.length ? [] : buildMissingSegmentsFromParent(tree, currentParentId, facets),
+          };
+        }
+      } else {
         currentParentNode = matchedBlocks[0];
         currentParentId = currentParentNode.id;
-      }
-    }
-    return abortMissingFacet(
-      'subject',
-      'لم يتمكن النموذج من تحديد المادة أو الوصول إلى مجلد مادة مؤكد. أدخل اسم المادة أولاً أو اختر وجهة موجودة؛ لن يتم إنشاء مسار تخميني.',
-    );
-  }
-
-  let subjectNode = null;
-  if (facets.block) {
-    const matchedBlocks = findMatchingChildren(tree, currentParentId, 'block', facets.block);
-    if (matchedBlocks.length > 1) {
-      return abortAmbiguous('block', matchedBlocks, `تطابق أكثر من بلوك تحت ${currentParentNode.name}.`);
-    }
-    if (matchedBlocks.length === 0) {
-      // If block was only inferred from an organ/topic keyword (not explicit "block/بلوك"),
-      // check whether `subject` exists directly under Term as a longitudinal course!
-      const directLongitudinal = !facets.blockExplicit
-        ? findMatchingChildren(tree, currentParentId, 'subject', facets.subject)
-        : [];
-      if (directLongitudinal.length === 1) {
-        subjectNode = directLongitudinal[0];
-      } else {
-        // Missing block under resolved Term -> anchor at Term!
-        const missingFacetsAfter = [];
-        if (!facets.teachingMode) missingFacetsAfter.push('teachingMode');
-        if (!facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
-        return {
-          ...baseResult,
-          status: missingFacetsAfter.length ? 'missing_facets' : 'missing_nodes',
-          closestParentId: currentParentId,
-          closestParentNode: currentParentNode,
-          missingFacets: missingFacetsAfter,
-          missingSegments: missingFacetsAfter.length ? [] : buildMissingSegmentsFromParent(tree, currentParentId, facets),
-        };
+        const matchedSubjects = findMatchingChildren(tree, currentParentId, 'subject', facets.subject);
+        if (matchedSubjects.length > 1) {
+          return abortAmbiguous('subject', matchedSubjects, `تطابقت أكثر من مادة تحت ${currentParentNode.name}.`);
+        }
+        if (matchedSubjects.length === 0) {
+          const missingFacetsAfter = [];
+          if (!isGlobalRefNoPresenter && !facets.teachingMode) missingFacetsAfter.push('teachingMode');
+          if (!isGlobalRefNoPresenter && !facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
+          return {
+            ...baseResult,
+            status: missingFacetsAfter.length ? 'missing_facets' : 'missing_nodes',
+            closestParentId: currentParentId,
+            closestParentNode: currentParentNode,
+            missingFacets: missingFacetsAfter,
+            missingSegments: missingFacetsAfter.length ? [] : buildMissingSegmentsFromParent(tree, currentParentId, facets),
+          };
+        }
+        subjectNode = matchedSubjects[0];
       }
     } else {
-      currentParentNode = matchedBlocks[0];
-      currentParentId = currentParentNode.id;
-      const matchedSubjects = findMatchingChildren(tree, currentParentId, 'subject', facets.subject);
-      if (matchedSubjects.length > 1) {
-        return abortAmbiguous('subject', matchedSubjects, `تطابقت أكثر من مادة تحت ${currentParentNode.name}.`);
+      const directLongitudinal = findMatchingChildren(tree, currentParentId, 'subject', facets.subject);
+      const blockChildren = tree.nodes.filter(
+        (n) => Number(n.parentId) === currentParentId && inferFolderSemanticRole(n, tree) === 'block',
+      );
+      const inBlockSubjects = [];
+      for (const blk of blockChildren) {
+        for (const s of findMatchingChildren(tree, blk.id, 'subject', facets.subject)) {
+          inBlockSubjects.push(s);
+        }
       }
-      if (matchedSubjects.length === 0) {
+      const allSubjMatches = [...directLongitudinal, ...inBlockSubjects];
+      if (allSubjMatches.length > 1) {
+        return abortAmbiguous(
+          'subject',
+          allSubjMatches,
+          `توجد المادة (${facets.subject}) في أكثر من موضع تحت ${currentParentNode.name} (${allSubjMatches.map((s) => s.fullPath).join(' | ')})؛ حدد البلوك أو الوجهة.`,
+        );
+      }
+      if (allSubjMatches.length === 0) {
         const missingFacetsAfter = [];
-        if (!facets.teachingMode) missingFacetsAfter.push('teachingMode');
-        if (!facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
+        if (!isGlobalRefNoPresenter && !facets.teachingMode) missingFacetsAfter.push('teachingMode');
+        if (!isGlobalRefNoPresenter && !facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
         return {
           ...baseResult,
           status: missingFacetsAfter.length ? 'missing_facets' : 'missing_nodes',
@@ -1062,32 +1259,75 @@ export function resolveAcademicHierarchyFromTree(
           missingSegments: missingFacetsAfter.length ? [] : buildMissingSegmentsFromParent(tree, currentParentId, facets),
         };
       }
-      subjectNode = matchedSubjects[0];
+      subjectNode = allSubjMatches[0];
     }
-  } else {
-    // No block provided: support longitudinal subjects directly under Term OR unique match inside one Block under Term
-    const directLongitudinal = findMatchingChildren(tree, currentParentId, 'subject', facets.subject);
-    const blockChildren = tree.nodes.filter(
-      (n) => Number(n.parentId) === currentParentId && inferFolderSemanticRole(n, tree) === 'block',
-    );
-    const inBlockSubjects = [];
-    for (const blk of blockChildren) {
-      for (const s of findMatchingChildren(tree, blk.id, 'subject', facets.subject)) {
-        inBlockSubjects.push(s);
+
+    currentParentNode = subjectNode;
+    currentParentId = subjectNode.id;
+  }
+
+  // 5. Teaching Mode tier (`theory` | `practical`) under Subject (or compact direct layout)
+  const isGlobalRefNoPresenterAtSubject =
+    isGlobalReferenceResource(facets.section || '', facets) &&
+    !facets.teachingMode &&
+    !facets.instructorName &&
+    !facets.contentProviderName;
+
+  if (isGlobalRefNoPresenterAtSubject) {
+    if (facets.section) {
+      const directBooks = findMatchingChildren(
+        tree,
+        currentParentId,
+        'category',
+        facets.section,
+        (child) => isMediaCompatibleWithFolder(detectedType, child),
+      );
+      if (directBooks.length === 1) {
+        const win = directBooks[0];
+        return {
+          ...baseResult,
+          status: 'exact_match',
+          matchedFolderId: win.id,
+          matchedNode: win,
+          closestParentId: currentParentId,
+          closestParentNode: currentParentNode,
+          confidence: 0.94,
+          reason: `تطابق مؤكد مع القسم الموجود (${win.fullPath})`,
+        };
       }
     }
-    const allSubjMatches = [...directLongitudinal, ...inBlockSubjects];
-    if (allSubjMatches.length > 1) {
-      return abortAmbiguous(
-        'subject',
-        allSubjMatches,
-        `توجد المادة (${facets.subject}) في أكثر من موضع تحت ${currentParentNode.name} (${allSubjMatches.map((s) => s.fullPath).join(' | ')})؛ حدد البلوك أو الوجهة.`,
+    return {
+      ...baseResult,
+      status: 'missing_nodes',
+      closestParentId: currentParentId,
+      closestParentNode: currentParentNode,
+      missingSegments: buildMissingSegmentsFromParent(tree, currentParentId, facets),
+    };
+  }
+
+  const subjectChildren = tree.nodes.filter((n) => Number(n.parentId) === currentParentId);
+  const subjectHasTheoryBranch = subjectChildren.some((n) => inferFolderSemanticRole(n, tree) === 'theory');
+  const compactDirectPresenterChildren =
+    !subjectHasTheoryBranch &&
+    !facets.teachingMode &&
+    subjectChildren.some((n) => ['doctor', 'content_provider'].includes(inferFolderSemanticRole(n, tree)));
+
+  if (!facets.teachingMode) {
+    if (compactDirectPresenterChildren && (facets.instructorName || facets.contentProviderName)) {
+      // Allow jumping directly to Tier 6 presenter resolution beneath compact Subject
+    } else {
+      return abortMissingFacet(
+        'teachingMode',
+        'لم يتم تحديد ما إذا كان المحتوى نظرياً أم عملياً. اختر أحد الفرعين قبل إنشاء المسار أو إدراج الملف.',
       );
     }
-    if (allSubjMatches.length === 0) {
-      // Missing longitudinal subject directly under Term
+  } else {
+    const matchedModes = findMatchingChildren(tree, currentParentId, facets.teachingMode, facets.teachingMode);
+    if (matchedModes.length > 1) {
+      return abortAmbiguous('mode', matchedModes, `تطابق أكثر من فرع (${facets.teachingMode}) تحت ${currentParentNode.name}.`);
+    }
+    if (matchedModes.length === 0) {
       const missingFacetsAfter = [];
-      if (!facets.teachingMode) missingFacetsAfter.push('teachingMode');
       if (!facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
       return {
         ...baseResult,
@@ -1098,37 +1338,9 @@ export function resolveAcademicHierarchyFromTree(
         missingSegments: missingFacetsAfter.length ? [] : buildMissingSegmentsFromParent(tree, currentParentId, facets),
       };
     }
-    subjectNode = allSubjMatches[0];
+    currentParentNode = matchedModes[0];
+    currentParentId = currentParentNode.id;
   }
-
-  currentParentNode = subjectNode;
-  currentParentId = subjectNode.id;
-
-  // 5. Teaching Mode tier (`theory` | `practical`) under Subject
-  if (!facets.teachingMode) {
-    return abortMissingFacet(
-      'teachingMode',
-      'لم يتم تحديد ما إذا كان المحتوى نظرياً أم عملياً. اختر أحد الفرعين قبل إنشاء المسار أو إدراج الملف.',
-    );
-  }
-  const matchedModes = findMatchingChildren(tree, currentParentId, facets.teachingMode, facets.teachingMode);
-  if (matchedModes.length > 1) {
-    return abortAmbiguous('mode', matchedModes, `تطابق أكثر من فرع (${facets.teachingMode}) تحت ${currentParentNode.name}.`);
-  }
-  if (matchedModes.length === 0) {
-    const missingFacetsAfter = [];
-    if (!facets.instructorName && !facets.contentProviderName) missingFacetsAfter.push('presenter');
-    return {
-      ...baseResult,
-      status: missingFacetsAfter.length ? 'missing_facets' : 'missing_nodes',
-      closestParentId: currentParentId,
-      closestParentNode: currentParentNode,
-      missingFacets: missingFacetsAfter,
-      missingSegments: missingFacetsAfter.length ? [] : buildMissingSegmentsFromParent(tree, currentParentId, facets),
-    };
-  }
-  currentParentNode = matchedModes[0];
-  currentParentId = currentParentNode.id;
 
   // 6. Presenter tier (`doctor` / `content_provider`) under Mode
   if (!facets.instructorName && !facets.contentProviderName) {
