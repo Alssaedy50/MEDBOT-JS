@@ -470,10 +470,10 @@ async function saveProposalEdit(db, jobId, field, value) {
       segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name: normalizeInstructorName(meta.instructorName) || meta.instructorName, nodeType: 'doctor' });
     }
     if (meta.contentProviderName && !segments.some((segment) => String(segment.nodeType || '').toLowerCase() === 'content_provider')) {
-      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
+      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','summaries','mcq','books','slides','transcripts','links'].includes(String(segment.nodeType || '').toLowerCase()));
       segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name: `مقدم الشروحات - ${meta.contentProviderName}`, nodeType: 'content_provider' });
     }
-    if (meta.section && !segments.some((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()))) {
+    if (meta.section && !segments.some((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','summaries','mcq','books','slides','transcripts','links'].includes(String(segment.nodeType || '').toLowerCase()))) {
       segments.push({ name: meta.section, nodeType: String(meta.sectionNodeType || detectedType || 'document') });
     }
   } else if (field === 'instructor') {
@@ -494,7 +494,7 @@ async function saveProposalEdit(db, jobId, field, value) {
     const name = `مقدم الشروحات - ${cleanValue}`;
     if (existing) existing.name = name;
     else {
-      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
+      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','summaries','mcq','books','slides','transcripts','links'].includes(String(segment.nodeType || '').toLowerCase()));
       segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name, nodeType: 'content_provider' });
     }
   } else if (field === 'section') {
@@ -726,9 +726,10 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     meta.section = typeNames[type]?.name || 'ملفات';
     meta.sectionNodeType = typeNames[type]?.nodeType || 'general';
     const segments = parseProposalSegments(row[6]);
-    const section = segments.find((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
-    if (section) { section.name = meta.section; section.nodeType = type; }
-    else segments.push({ name: meta.section, nodeType: type });
+    const section = segments.find((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','summaries','mcq','books','slides','transcripts','links'].includes(String(segment.nodeType || '').toLowerCase()));
+    const sectionNodeType = typeNames[type]?.nodeType || 'general';
+    if (section) { section.name = meta.section; section.nodeType = sectionNodeType; }
+    else segments.push({ name: meta.section, nodeType: sectionNodeType });
     const reconciledSegments = await reconcileProposalSegments(db, Number(row[5] || 0), meta, type, segments);
     segments.splice(0, segments.length, ...reconciledSegments);
     const pathDisplay = await buildProposalPathDisplay(db, Number(row[5] || 0), segments);
