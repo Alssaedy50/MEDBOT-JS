@@ -1528,6 +1528,33 @@ export async function executeOwnerApprovalDecision(
     [Number(id)],
   );
 
+  const hasCompleteAcademicMetadata = (meta) =>
+    Boolean(
+      meta?.subject &&
+      ['theory', 'practical'].includes(String(meta?.teachingMode || '').toLowerCase()) &&
+      (meta?.instructorName || meta?.contentProviderName) &&
+      meta?.section,
+    );
+
+  const hasCompleteAcademicFolderPath = async (folderId) => {
+    const rows = await all(
+      db,
+      `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
+         SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
+         UNION ALL
+         SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
+         FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
+       )
+       SELECT node_type FROM folder_chain`,
+      [Number(folderId)],
+    ).catch(() => []);
+    const types = new Set(rows.map((row) => String(row?.[0] || '').toLowerCase()));
+    return types.has('subject') &&
+      (types.has('theory') || types.has('practical')) &&
+      (types.has('doctor') || types.has('instructor') || types.has('teacher') || types.has('content_provider')) &&
+      ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].some((type) => types.has(type));
+  };
+
   if (action === 'postpone') {
     await run(
       db,
@@ -1580,6 +1607,9 @@ export async function executeOwnerApprovalDecision(
     if (!folderRow) {
       return { ok: false, text: '⚠️ القسم المختار غير موجود.' };
     }
+    if (!(await hasCompleteAcademicFolderPath(fid))) {
+      return { ok: false, status: 'incomplete_destination', text: '⚠️ الوجهة المختارة لا تطابق الهيكل المعتمد. يجب أن تحتوي على المادة ← النظري/العملي ← الدكتور/مقدم الشروحات ← فئة المحتوى. اختر قسماً مكتملاً أو استكمل إنشاء المسار.' };
+    }
     const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
       jobId: id,
       folderId: fid,
@@ -1611,6 +1641,9 @@ export async function executeOwnerApprovalDecision(
   }
 
   if (action === 'approve_create' || action === 'approve_batch_create') {
+    if (!hasCompleteAcademicMetadata(extractedMetadata)) {
+      return { ok: false, status: 'needs_owner_input', text: '⚠️ لا يمكن اعتماد هذا المسار بعد. أكمل اسم المادة، وحدد النظري/العملي، وأدخل اسم الدكتور أو مقدم الشروحات، وتأكد من تحديد فئة المحتوى.' };
+    }
     const closestParentId = propRow ? Number(propRow[1] || 0) : 0;
     let segments = [];
     try {
@@ -1665,6 +1698,16 @@ export async function executeOwnerApprovalDecision(
          ORDER BY sequence_no ASC, id ASC`,
         [String(batchId), Number(id)],
       );
+      const incompleteSibling = siblingJobs.find((sJob) => {
+        let siblingMeta = {};
+        try { siblingMeta = sJob[5] ? JSON.parse(sJob[5]) : {}; } catch { siblingMeta = {}; }
+        return !hasCompleteAcademicMetadata(siblingMeta) ||
+          String(siblingMeta.subject || '') !== String(extractedMetadata.subject || '') ||
+          String(siblingMeta.teachingMode || '') !== String(extractedMetadata.teachingMode || '');
+      });
+      if (incompleteSibling) {
+        return { ok: false, status: 'batch_review_required', text: `⚠️ لا يمكن اعتماد الدفعة كلها لأن الملف #${incompleteSibling[0]} لا يملك بيانات أكاديمية مكتملة أو لا يطابق المادة/النظري-العملي. اعتمد الملف الحالي منفرداً ثم راجع بقية الملفات.` };
+      }
       for (const sJob of siblingJobs) {
         let sMeta = {};
         try {
