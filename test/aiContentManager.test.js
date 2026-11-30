@@ -117,6 +117,32 @@ function createFakeBot({ fileContentsById = {} } = {}) {
   };
 }
 
+test('Legacy hierarchy repair: owner approval adds the missing term, teaching branch, and mirrored doctor folder', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const year = await addFolder(db, 0, 'السنة الثانية', 'year');
+  const term = await addFolder(db, year, 'الفصل الأول', 'term');
+  const subject = await addFolder(db, term, 'التشريح (Anatomy)', 'subject');
+  const theory = await addFolder(db, subject, 'النظري', 'theory');
+  const doctor = await addFolder(db, theory, 'د. عارف عبد المغني', 'doctor');
+
+  await ownerCreateAcademicHierarchyChain(db, env, {
+    ownerId: 1001,
+    actorRole: 'owner',
+    parentFolderId: doctor,
+    segments: [{ name: 'فيديوهات', nodeType: 'video' }],
+  });
+
+  const terms = await all(db, 'SELECT name FROM folders WHERE parent_id = ? AND node_type = ?', [year, 'term']);
+  assert.equal(terms.length, 2);
+  const modes = await all(db, 'SELECT id, node_type FROM folders WHERE parent_id = ?', [subject]);
+  assert.deepEqual(modes.map((row) => row[1]).sort(), ['practical', 'theory']);
+  const practical = modes.find((row) => row[1] === 'practical');
+  const practicalDoctor = await get(db, 'SELECT id FROM folders WHERE parent_id = ? AND node_type = ? AND name = ?', [Number(practical[0]), 'doctor', 'د. عارف عبد المغني']);
+  assert.ok(practicalDoctor, 'The existing teacher is mirrored under the practical branch');
+});
+
 test('Academic taxonomy: AI suggestions cannot bypass the canonical subject → teaching mode → presenter → resource path', () => {
   const subject = {
     id: 10,
