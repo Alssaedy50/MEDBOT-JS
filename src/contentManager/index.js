@@ -568,15 +568,15 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     const chunks = [];
     let remaining = sourceText;
     while (remaining.length > 3500) {
-      let cut = remaining.lastIndexOf('\\n', 3500);
+      let cut = remaining.lastIndexOf('\n', 3500);
       if (cut < 1750) cut = 3500;
       chunks.push(remaining.slice(0, cut));
-      remaining = remaining.slice(cut).replace(/^\\n+/, '');
+      remaining = remaining.slice(cut).replace(/^\n+/, '');
     }
     if (remaining) chunks.push(remaining);
     for (let index = 0; index < chunks.length; index++) {
       const label = chunks.length > 1 ? ` (${index + 1}/${chunks.length})` : '';
-      await ctx.reply(`📝 <b>النص الأصلي للملف #${jobId}${label}</b>\\n<pre>${escapeContentManagerHtml(chunks[index])}</pre>`, { parse_mode: 'HTML' });
+      await ctx.reply(`📝 <b>النص الأصلي للملف #${jobId}${label}</b>\n<pre>${escapeContentManagerHtml(chunks[index])}</pre>`, { parse_mode: 'HTML' });
     }
     return null;
   }
