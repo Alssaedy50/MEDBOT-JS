@@ -319,6 +319,25 @@ export async function ownerCreateAcademicHierarchyChain(
       continue;
     }
 
+    if (['doctor', 'content_provider'].includes(nodeType)) {
+      const presenterParentId = currentTeachingModeId || currentParentId;
+      const presenterId = await ensureChild(presenterParentId, cleanName, nodeType);
+      currentParentId = presenterId;
+      if (currentSubjectId && currentTeachingModeId) {
+        const modeRows = await all(
+          db,
+          'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)',
+          [currentSubjectId, 'theory', 'practical'],
+        ).catch(() => []);
+        for (const modeRow of modeRows) {
+          const siblingModeId = Number(modeRow[0]);
+          if (siblingModeId === currentTeachingModeId) continue;
+          await ensureChild(siblingModeId, cleanName, nodeType);
+        }
+      }
+      continue;
+    }
+
     const childId = await ensureChild(currentParentId, cleanName, nodeType);
     currentParentId = childId;
     if (nodeType === 'year') {
@@ -335,20 +354,7 @@ export async function ownerCreateAcademicHierarchyChain(
       await ensureChild(currentSubjectId, 'العملي', 'practical');
     }
 
-    // Keep the teacher/provider identity available under both theory and
-    // practical branches; resource-category folders remain branch-specific.
-    if (['doctor', 'content_provider'].includes(nodeType) && currentSubjectId && currentTeachingModeId) {
-      const modeRows = await all(
-        db,
-        'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)',
-        [currentSubjectId, 'theory', 'practical'],
-      ).catch(() => []);
-      for (const modeRow of modeRows) {
-        const siblingModeId = Number(modeRow[0]);
-        if (siblingModeId === currentTeachingModeId) continue;
-        await ensureChild(siblingModeId, cleanName, nodeType);
-      }
-    }
+
   }
 
   if (createdFolders.length > 0) {
