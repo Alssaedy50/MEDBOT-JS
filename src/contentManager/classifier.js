@@ -87,7 +87,10 @@ export const BILINGUAL_ACADEMIC_LEXICON = {
     { canonical: 'العظام (Orthopedics)', nodeType: 'subject', terms: ['عظام', 'جراحة العظام', 'orthopedics', 'ortho'] },
   ],
   sections: [
-    { canonical: 'محاضرات', nodeType: 'document', terms: ['محاضره', 'محاضرة', 'محاضرات', 'سلايدات', 'سلايد', 'بوربوينت', 'عروض', 'lecture', 'lectures', 'lec', 'slides', 'ppt', 'presentation'] },
+    { canonical: 'محاضرات', nodeType: 'document', terms: ['محاضره', 'محاضرة', 'محاضرات', 'lecture', 'lectures', 'lec'] },
+    { canonical: 'سلايدات وعروض تقديمية', nodeType: 'slides', terms: ['سلايدات', 'سلايد', 'بوربوينت', 'عروض', 'slides', 'ppt', 'presentation', 'powerpoint'] },
+    { canonical: 'تفريغات نصية', nodeType: 'transcripts', terms: ['تفريغ', 'تفريغات', 'تفريغ صوتي', 'transcript', 'transcripts', 'transcription'] },
+    { canonical: 'روابط ومصادر إلكترونية', nodeType: 'links', terms: ['روابط', 'رابط', 'مصادر إلكترونية', 'مواقع', 'links', 'url', 'website', 'websites'] },
     { canonical: 'عملي', nodeType: 'document', terms: ['عملي', 'معمل', 'مختبر', 'سيميوليشن', 'سريري', 'لاب', 'practical', 'lab', 'laboratory', 'clinical', 'osce', 'ospe'] },
     { canonical: 'ملخصات', nodeType: 'summaries', terms: ['ملخص', 'ملخصات', 'تحديد', 'تحديدات', 'مراجعة', 'شيت', 'شيتات', 'دفتر', 'summary', 'summaries', 'notes', 'review', 'handout', 'sheet'] },
     { canonical: 'بنوك أسئلة واختبارات', nodeType: 'mcq', terms: ['اسئلة', 'بنك اسئلة', 'بنوك', 'امتحان', 'امتحانات', 'اختبار', 'اختبارات', 'تجميعات', 'كويز', 'mcq', 'mcqs', 'quiz', 'exam', 'exams', 'past papers', 'questions', 'qbank'] },
@@ -776,7 +779,7 @@ async function classifyWithAiProviders(
       contentProviderName: 'verified other explanation provider/source name or null',
       teachingMode: 'theory|practical|null',
       closestParentId: 'ID of the nearest relevant existing hierarchy node, or 0',
-      proposedSegments: [{ name: 'only one missing folder name', nodeType: 'year|term|block|subject|theory|practical|doctor|document|summaries|mcq|books|audio|video|photo|general' }],
+      proposedSegments: [{ name: 'only one missing folder name', nodeType: 'year|term|block|subject|theory|practical|doctor|content_provider|document|slides|transcripts|summaries|mcq|books|audio|video|photo|links|general' }],
       reason: 'Arabic explanation of why it matched or why a new section is needed',
     },
   });
@@ -1206,7 +1209,7 @@ export async function classifyAcademicResource({
   const matchedHasSubject = matchedChain.some((node) => String(node.nodeType || '').toLowerCase() === 'subject');
   const matchedHasTeachingMode = matchedChain.some((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasPresenter = matchedChain.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
-  const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'general'].includes(String(node.nodeType || '').toLowerCase()));
+  const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'slides', 'transcripts', 'links', 'general'].includes(String(node.nodeType || '').toLowerCase()));
   const completeAcademicPath = matchedHasSubject && matchedHasTeachingMode && matchedHasPresenter && matchedHasResourceCategory;
 
   if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD && completeAcademicPath) {
