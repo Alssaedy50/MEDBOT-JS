@@ -969,9 +969,10 @@ export function buildProposedHierarchySegments(tree, closestParentId, facets, ai
       : null,
     facets.instructorName
       ? { name: normalizeInstructorName(facets.instructorName) || facets.instructorName, nodeType: 'doctor' }
-      : facets.contentProviderName
-        ? { name: `مقدم الشروحات - ${facets.contentProviderName}`, nodeType: 'content_provider' }
-        : null,
+      : null,
+    facets.contentProviderName
+      ? { name: `مقدم الشروحات - ${facets.contentProviderName}`, nodeType: 'content_provider' }
+      : null,
     facets.section ? { name: facets.section, nodeType: facets.sectionNodeType || 'document' } : null,
   ].filter(Boolean);
 
