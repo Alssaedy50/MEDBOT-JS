@@ -262,6 +262,7 @@ export async function ownerCreateAcademicHierarchyChain(
   });
 
   let currentParentId = Number(parentFolderId) || 0;
+  let currentYearId = null;
   let currentSubjectId = null;
   let currentTeachingModeId = null;
   const createdFolders = [];
@@ -279,6 +280,7 @@ export async function ownerCreateAcademicHierarchyChain(
        SELECT id, node_type FROM folder_chain ORDER BY depth ASC`,
       [currentParentId],
     ).catch(() => []);
+    currentYearId = Number(ancestors.find((row) => String(row?.[1] || '').toLowerCase() === 'year')?.[0] || 0) || null;
     currentSubjectId = Number(ancestors.find((row) => String(row?.[1] || '').toLowerCase() === 'subject')?.[0] || 0) || null;
     currentTeachingModeId = Number(ancestors.find((row) => ['theory', 'practical'].includes(String(row?.[1] || '').toLowerCase()))?.[0] || 0) || null;
   }
@@ -295,6 +297,11 @@ export async function ownerCreateAcademicHierarchyChain(
     createdFolders.push({ id, name, nodeType, parentId: Number(parentId) || 0 });
     return id;
   };
+
+  if (currentYearId) {
+    await ensureChild(currentYearId, 'الفصل الأول', 'term');
+    await ensureChild(currentYearId, 'الفصل الثاني', 'term');
+  }
 
   for (const seg of segments) {
     const rawName = typeof seg === 'string' ? seg : seg?.name;
@@ -314,6 +321,11 @@ export async function ownerCreateAcademicHierarchyChain(
 
     const childId = await ensureChild(currentParentId, cleanName, nodeType);
     currentParentId = childId;
+    if (nodeType === 'year') {
+      currentYearId = childId;
+      await ensureChild(currentYearId, 'الفصل الأول', 'term');
+      await ensureChild(currentYearId, 'الفصل الثاني', 'term');
+    }
     if (nodeType === 'subject') {
       currentSubjectId = childId;
       currentTeachingModeId = null;
