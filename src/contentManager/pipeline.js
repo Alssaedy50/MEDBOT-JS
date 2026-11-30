@@ -1538,7 +1538,7 @@ export async function executeOwnerApprovalDecision(
       meta?.section,
     );
 
-  const hasCompleteAcademicFolderPath = async (folderId) => {
+  const hasCompleteAcademicFolderPath = async (folderId, meta = {}) => {
     const chain = await all(
       db,
       `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
@@ -1553,19 +1553,22 @@ export async function executeOwnerApprovalDecision(
     const types = new Set(chain.map((row) => String(row?.[3] || '').toLowerCase()));
     const year = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'year');
     const subject = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'subject');
-    const presenters = chain.filter((row) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(row?.[3] || '').toLowerCase()));
-    if (!year || !subject || !presenters.length || !types.has('term')) return false;
+    const expectedPresenters = [
+      meta?.instructorName ? { name: String(meta.instructorName), nodeType: 'doctor' } : null,
+      meta?.contentProviderName ? { name: `مقدم الشروحات - ${String(meta.contentProviderName).replace(/^مقدم\\s*الشروحات\\s*[-:：]?\\s*/i, '').trim()}`, nodeType: 'content_provider' } : null,
+    ].filter(Boolean);
+    if (!year || !subject || !expectedPresenters.length || !types.has('term')) return false;
 
     const terms = await all(db, 'SELECT id FROM folders WHERE parent_id = ? AND node_type = ?', [Number(year[0]), 'term']).catch(() => []);
     const modes = await all(db, 'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)', [Number(subject[0]), 'theory', 'practical']).catch(() => []);
     if (terms.length < 2 || !modes.some((row) => row[1] === 'theory') || !modes.some((row) => row[1] === 'practical')) return false;
 
-    const presenterChecks = await Promise.all(presenters.flatMap((presenter) =>
+    const presenterChecks = await Promise.all(expectedPresenters.flatMap((presenter) =>
       modes.map(async (mode) => {
         const rows = await all(
           db,
           'SELECT id FROM folders WHERE parent_id = ? AND node_type = ? AND name = ? LIMIT 1',
-          [Number(mode[0]), String(presenter[3]), String(presenter[2])],
+          [Number(mode[0]), presenter.nodeType, presenter.name],
         ).catch(() => []);
         return rows.length > 0;
       })
@@ -1629,7 +1632,7 @@ export async function executeOwnerApprovalDecision(
     if (!folderRow) {
       return { ok: false, text: '⚠️ القسم المختار غير موجود.' };
     }
-    if (!(await hasCompleteAcademicFolderPath(fid))) {
+    if (!(await hasCompleteAcademicFolderPath(fid, extractedMetadata))) {
       return { ok: false, status: 'incomplete_destination', text: '⚠️ الوجهة المختارة لا تطابق الهيكل المعتمد. يجب أن تحتوي على المادة ← النظري/العملي ← الدكتور/مقدم الشروحات ← فئة المحتوى. اختر قسماً مكتملاً أو استكمل إنشاء المسار.' };
     }
     const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
