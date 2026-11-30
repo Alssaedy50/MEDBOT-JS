@@ -368,7 +368,9 @@ async function dispatchTelegramUpdate(update, { env }) {
 
   const handlers = {
     command: async (ctx) => {
-      const proposalEditReply = await handleContentManagerOwnerMessage(ctx, bot, env);
+      const proposalEditReply = /^\\/cancel$/i.test(String(ctx.text || '').trim())
+        ? await handleContentManagerOwnerMessage(ctx, bot, env)
+        : null;
       if (proposalEditReply) return proposalEditReply;
       clearPendingStates(ctx.userData);
 
