@@ -1659,6 +1659,28 @@ export async function executeOwnerApprovalDecision(
       };
     }
 
+    let siblingJobs = [];
+    if (action === 'approve_batch_create') {
+      siblingJobs = await all(
+        db,
+        `SELECT id, file_id, original_filename, detected_type, clean_title, extracted_metadata
+         FROM ingestion_jobs
+         WHERE batch_id = ? AND status = 'pending_approval' AND id != ?
+         ORDER BY sequence_no ASC, id ASC`,
+        [String(batchId), Number(id)],
+      );
+      const incompleteSibling = siblingJobs.find((sJob) => {
+        let siblingMeta = {};
+        try { siblingMeta = sJob[5] ? JSON.parse(sJob[5]) : {}; } catch { siblingMeta = {}; }
+        return !hasCompleteAcademicMetadata(siblingMeta) ||
+          String(siblingMeta.subject || '') !== String(extractedMetadata.subject || '') ||
+          String(siblingMeta.teachingMode || '') !== String(extractedMetadata.teachingMode || '');
+      });
+      if (incompleteSibling) {
+        return { ok: false, status: 'batch_review_required', text: `⚠️ لا يمكن اعتماد الدفعة كلها لأن الملف #${incompleteSibling[0]} لا يملك بيانات أكاديمية مكتملة أو لا يطابق المادة/النظري-العملي. اعتمد الملف الحالي منفرداً ثم راجع بقية الملفات.` };
+      }
+    }
+
     const created = await ownerCreateAcademicHierarchyChain(db, env, {
       ownerId: Number(ownerId),
       actorRole: 'owner',
@@ -1689,25 +1711,6 @@ export async function executeOwnerApprovalDecision(
 
     let batchInsertedCount = 1;
     if (action === 'approve_batch_create') {
-      // Find all other pending jobs in the same batch (or with the same proposed path) in sequential order
-      const siblingJobs = await all(
-        db,
-        `SELECT id, file_id, original_filename, detected_type, clean_title, extracted_metadata
-         FROM ingestion_jobs
-         WHERE batch_id = ? AND status = 'pending_approval' AND id != ?
-         ORDER BY sequence_no ASC, id ASC`,
-        [String(batchId), Number(id)],
-      );
-      const incompleteSibling = siblingJobs.find((sJob) => {
-        let siblingMeta = {};
-        try { siblingMeta = sJob[5] ? JSON.parse(sJob[5]) : {}; } catch { siblingMeta = {}; }
-        return !hasCompleteAcademicMetadata(siblingMeta) ||
-          String(siblingMeta.subject || '') !== String(extractedMetadata.subject || '') ||
-          String(siblingMeta.teachingMode || '') !== String(extractedMetadata.teachingMode || '');
-      });
-      if (incompleteSibling) {
-        return { ok: false, status: 'batch_review_required', text: `⚠️ لا يمكن اعتماد الدفعة كلها لأن الملف #${incompleteSibling[0]} لا يملك بيانات أكاديمية مكتملة أو لا يطابق المادة/النظري-العملي. اعتمد الملف الحالي منفرداً ثم راجع بقية الملفات.` };
-      }
       for (const sJob of siblingJobs) {
         let sMeta = {};
         try {
