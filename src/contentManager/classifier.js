@@ -1237,7 +1237,14 @@ export async function classifyAcademicResource({
   const matchedHasTeachingMode = matchedChain.some((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasPresenter = matchedChain.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'slides', 'transcripts', 'links', 'general'].includes(String(node.nodeType || '').toLowerCase()));
-  const matchedPresenterNodes = matchedChain.filter((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
+  const expectedPresenterFolders = [
+    mergedFacets.instructorName
+      ? { name: normalizeInstructorName(mergedFacets.instructorName) || mergedFacets.instructorName, nodeType: 'doctor' }
+      : null,
+    mergedFacets.contentProviderName
+      ? { name: `مقدم الشروحات - ${mergedFacets.contentProviderName}`, nodeType: 'content_provider' }
+      : null,
+  ].filter(Boolean);
   const yearChildren = matchedYearNode
     ? tree.nodes.filter((node) => Number(node.parentId) === Number(matchedYearNode.id) && String(node.nodeType || '').toLowerCase() === 'term')
     : [];
@@ -1248,11 +1255,11 @@ export async function classifyAcademicResource({
   const hasTheory = subjectChildren.some((node) => String(node.nodeType || '').toLowerCase() === 'theory');
   const hasPractical = subjectChildren.some((node) => String(node.nodeType || '').toLowerCase() === 'practical');
   const modeChildren = subjectChildren.filter((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
-  const hasPresenterFoldersInBothModes = matchedPresenterNodes.length > 0 && modeChildren.length >= 2 &&
-    matchedPresenterNodes.every((presenter) => modeChildren.every((mode) =>
+  const hasPresenterFoldersInBothModes = expectedPresenterFolders.length > 0 && modeChildren.length >= 2 &&
+    expectedPresenterFolders.every((presenter) => modeChildren.every((mode) =>
       tree.nodes.some((node) =>
         Number(node.parentId) === Number(mode.id) &&
-        String(node.nodeType || '').toLowerCase() === String(presenter.nodeType || '').toLowerCase() &&
+        String(node.nodeType || '').toLowerCase() === presenter.nodeType &&
         normalizeAcademicToken(node.name) === normalizeAcademicToken(presenter.name)
       )
     ));
