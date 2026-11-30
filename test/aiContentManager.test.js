@@ -909,7 +909,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
   await addFolder(db, pharmPractical, 'د. أحمد الحكيمي', 'doctor');
   const lec = await addFolder(db, pharmDoctor, 'محاضرات', 'document');
 
-  // Batch burst: item 1 carries context ("السنة الأولى فارما محاضرات"), items 2 & 3 rely on shared batch context
+  // Batch burst: item 1 carries context ("السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات"), items 2 & 3 rely on shared batch context
   const batchRes = await ingestTelegramBatch({
     db,
     bot,
@@ -936,7 +936,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
           file_name: 'Pharmacology_Lecture_2.pdf',
           mime_type: 'application/pdf',
         },
-        caption: 'السنة الأولى فارما محاضرات',
+        caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات',
       },
       {
         message_id: 3,
@@ -947,7 +947,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
           file_name: 'Pharmacology_Lecture_3.pdf',
           mime_type: 'application/pdf',
         },
-        caption: 'السنة الأولى فارما محاضرات',
+        caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات',
       },
     ],
   });
@@ -978,7 +978,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
         file_name: 'Pharmacology_Lecture_1.pdf',
         mime_type: 'application/pdf',
       },
-      caption: 'السنة الأولى فارما محاضرات',
+      caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات',
     },
   });
   assert.equal(titleDup.status, 'duplicate');
@@ -998,7 +998,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
         file_name: 'Pharmacology_Lecture_1_v2_محدث.pdf',
         mime_type: 'application/pdf',
       },
-      caption: 'السنة الأولى فارما محاضرات محدث',
+      caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات محدث',
     },
   });
   assert.equal(revUpload.status, 'inserted');
@@ -1276,7 +1276,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
         chat: { id: -100123456, type: 'channel', title: 'MEDBOT Input Channel' },
         forward_origin: {
           type: 'channel',
-          chat: { id: -100777666555, type: 'channel', title: 'السنة الثانية علم التشريح محاضرات' },
+          chat: { id: -100777666555, type: 'channel', title: 'السنة الثانية الفصل الأول علم التشريح النظري دكتور المادة: د. عارف عبد المغني محاضرات' },
           message_id: 77,
           date: 1700000050,
         },
@@ -1286,6 +1286,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
           file_name: 'Abdomen_Lecture_2.pdf',
           mime_type: 'application/pdf',
         },
+        caption: 'النظري دكتور المادة: د. عارف عبد المغني',
       },
     });
     assert.equal(r2.status, 200);
