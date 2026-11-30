@@ -312,6 +312,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
   // Seed authoritative academic hierarchy
   const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
   const t1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  await addFolder(db, y2, 'الفصل الثاني', 'term');
   const cvs = await addFolder(db, t1, 'بلوك القلب والأوعية الدموية (CVS)', 'block');
   const patho = await addFolder(db, cvs, 'علم الأمراض (Pathology)', 'subject');
   const pathoTheory = await addFolder(db, patho, 'النظري', 'theory');
@@ -469,6 +470,7 @@ test('3. Duplicate Prevention & Self-Archive Loop Protection', async () => {
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
   const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  await addFolder(db, y1, 'الفصل الثاني', 'term');
   const anat = await addFolder(db, sem1, 'التشريح (Anatomy)', 'subject');
   const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
   const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
@@ -642,6 +644,7 @@ test('5. Restored Full MEDBOT Platform + Integrated Owner AI Content Manager + I
   // Seed a target section so channel_post auto-ingestion can be tested end-to-end
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
   const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  await addFolder(db, y1, 'الفصل الثاني', 'term');
   const anat = await addFolder(db, sem1, 'التشريح (Anatomy)', 'subject');
   const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
   const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
@@ -846,6 +849,7 @@ test('6. Retry Engine recovers failed processing jobs', async () => {
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
   const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  await addFolder(db, y1, 'الفصل الثاني', 'term');
   const physio = await addFolder(db, sem1, 'علم وظائف الأعضاء (Physiology)', 'subject');
   const physioTheory = await addFolder(db, physio, 'النظري', 'theory');
   const physioPractical = await addFolder(db, physio, 'العملي', 'practical');
@@ -963,6 +967,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
   const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  await addFolder(db, y1, 'الفصل الثاني', 'term');
   const pharm = await addFolder(db, sem1, 'علم الأدوية (Pharmacology)', 'subject');
   const pharmTheory = await addFolder(db, pharm, 'النظري', 'theory');
   const pharmPractical = await addFolder(db, pharm, 'العملي', 'practical');
@@ -1259,6 +1264,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
 
   const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
   const sem1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  await addFolder(db, y2, 'الفصل الثاني', 'term');
   const anat = await addFolder(db, sem1, 'علم التشريح (Anatomy)', 'subject');
   const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
   const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
