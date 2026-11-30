@@ -1674,7 +1674,9 @@ export async function executeOwnerApprovalDecision(
         try { siblingMeta = sJob[5] ? JSON.parse(sJob[5]) : {}; } catch { siblingMeta = {}; }
         return !hasCompleteAcademicMetadata(siblingMeta) ||
           String(siblingMeta.subject || '') !== String(extractedMetadata.subject || '') ||
-          String(siblingMeta.teachingMode || '') !== String(extractedMetadata.teachingMode || '');
+          String(siblingMeta.teachingMode || '') !== String(extractedMetadata.teachingMode || '') ||
+          String(siblingMeta.section || '') !== String(extractedMetadata.section || '') ||
+          String(siblingMeta.instructorName || siblingMeta.contentProviderName || '') !== String(extractedMetadata.instructorName || extractedMetadata.contentProviderName || '');
       });
       if (incompleteSibling) {
         return { ok: false, status: 'batch_review_required', text: `⚠️ لا يمكن اعتماد الدفعة كلها لأن الملف #${incompleteSibling[0]} لا يملك بيانات أكاديمية مكتملة أو لا يطابق المادة/النظري-العملي. اعتمد الملف الحالي منفرداً ثم راجع بقية الملفات.` };
