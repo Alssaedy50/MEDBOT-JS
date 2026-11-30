@@ -273,6 +273,8 @@ async function buildProposalEditMenu(db, jobId) {
   const lines = [
     `🧭 <b>مراجعة بيانات الملف (#${row[0]})</b>`,
     `📄 العنوان: <b>${escapeContentManagerHtml(row[1] || 'غير محدد')}</b>`,
+    `🎓 المستوى: <b>${escapeContentManagerHtml(meta.level || 'غير محدد')}</b>`,
+    `📅 الترم: <b>${escapeContentManagerHtml(meta.term || 'غير محدد')}</b>`,
     `🗂 النوع: <code>${escapeContentManagerHtml(row[2] || 'غير محدد')}</code>`,
     `📚 المادة: <b>${escapeContentManagerHtml(meta.subject || 'غير محددة')}</b>`,
     `👨‍🏫 الدكتور: <b>${escapeContentManagerHtml(meta.instructorName || 'غير محدد')}</b>`,
@@ -284,6 +286,8 @@ async function buildProposalEditMenu(db, jobId) {
     'اختر عنصراً لتعديله. بعد كل تعديل ستعود إلى هذه القائمة لتكمل بقية البيانات بالتسلسل.',
   ];
   const keyboard = [
+    [{ text: '✏️ المستوى الدراسي', callback_data: `cm_app_edit_field:${jobId}:level` }],
+    [{ text: '✏️ الترم', callback_data: `cm_app_edit_field:${jobId}:term` }],
     [{ text: '✏️ اسم المادة', callback_data: `cm_app_edit_field:${jobId}:subject` }],
     [{ text: '✏️ اسم الدكتور', callback_data: `cm_app_edit_field:${jobId}:instructor` }],
     [{ text: '✏️ مقدم الشروحات/المصدر', callback_data: `cm_app_edit_field:${jobId}:presenter` }],
@@ -404,7 +408,12 @@ async function saveProposalEdit(db, jobId, field, value) {
   const cleanValue = String(value || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   if (!cleanValue) return { ok: false, message: 'الاسم فارغ. أرسل اسماً صحيحاً.' };
 
-  if (field === 'title') {
+  if (field === 'level') {
+    meta.level = cleanValue;
+  } else if (field === 'term') {
+    const normalizedTerm = /(?:الثاني|second|2)/i.test(cleanValue) ? 'الفصل الثاني' : /(?:الأول|اول|first|1)/i.test(cleanValue) ? 'الفصل الأول' : cleanValue;
+    meta.term = normalizedTerm;
+  } else if (field === 'title') {
     await run(db, 'UPDATE ingestion_jobs SET clean_title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [cleanValue, Number(jobId)]);
   } else if (field === 'subject') {
     meta.subject = cleanValue;
@@ -594,6 +603,8 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     const jobId = Number(parts[1]);
     const field = data.startsWith('cm_app_edit_segment:') ? `segment:${parts[2]}` : parts[2];
     const prompts = {
+      level: 'أرسل المستوى الدراسي (مثال: السنة الثانية).',
+      term: 'أرسل الترم (الفصل الأول أو الفصل الثاني).',
       subject: 'أرسل اسم المادة الصحيح (مثال: Anatomy).',
       instructor: 'أرسل اسم الدكتور فقط (مثال: عارف عبد المغني). سيُحفظ بالصيغة الموحدة: د. عارف عبد المغني.',
       presenter: 'أرسل اسم مقدم الشروحات أو مصدر المحتوى (مثال: اللجنة العلمية دفعة 15). سيُنشأ له مجلد مستقل عن دكتور المادة.',
