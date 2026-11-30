@@ -1219,6 +1219,17 @@ export async function classifyAcademicResource({
   if (!mergedFacets.level && matchedYearNode?.name) mergedFacets.level = matchedYearNode.name;
   if (!mergedFacets.term && matchedTermNode?.name) mergedFacets.term = matchedTermNode.name;
   if (!mergedFacets.subject && matchedSubjectNode?.name) mergedFacets.subject = matchedSubjectNode.name;
+  const matchedModeNode = matchedChain.find((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
+  const matchedDoctorNode = matchedChain.find((node) => String(node.nodeType || '').toLowerCase() === 'doctor');
+  const matchedProviderNode = matchedChain.find((node) => String(node.nodeType || '').toLowerCase() === 'content_provider');
+  const matchedResourceNode = [...matchedChain].reverse().find((node) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].includes(String(node.nodeType || '').toLowerCase()));
+  if (!mergedFacets.teachingMode && matchedModeNode) mergedFacets.teachingMode = String(matchedModeNode.nodeType).toLowerCase();
+  if (!mergedFacets.instructorName && matchedDoctorNode?.name) mergedFacets.instructorName = normalizeInstructorName(matchedDoctorNode.name);
+  if (!mergedFacets.contentProviderName && matchedProviderNode?.name) mergedFacets.contentProviderName = String(matchedProviderNode.name).replace(/^مقدم\\s*الشروحات\\s*[-:：]?\\s*/i, '').trim();
+  if (!mergedFacets.section && matchedResourceNode?.name) {
+    mergedFacets.section = matchedResourceNode.name;
+    mergedFacets.sectionNodeType = String(matchedResourceNode.nodeType || mergedFacets.sectionNodeType).toLowerCase();
+  }
   const matchedHasYear = matchedChain.some((node) => String(node.nodeType || '').toLowerCase() === 'year');
   const matchedHasTerm = matchedChain.some((node) => String(node.nodeType || '').toLowerCase() === 'term');
   const matchedHasSubject = matchedChain.some((node) => String(node.nodeType || '').toLowerCase() === 'subject');
@@ -1257,6 +1268,17 @@ export async function classifyAcademicResource({
   if (!mergedFacets.term && parentTermNode?.name) mergedFacets.term = parentTermNode.name;
   const parentHasSubject = Boolean(parentSubjectNode);
   if (!mergedFacets.subject && parentSubjectNode?.name) mergedFacets.subject = parentSubjectNode.name;
+  const parentModeNode = parentNode?.chain?.find((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
+  const parentDoctorNode = parentNode?.chain?.find((node) => String(node.nodeType || '').toLowerCase() === 'doctor');
+  const parentProviderNode = parentNode?.chain?.find((node) => String(node.nodeType || '').toLowerCase() === 'content_provider');
+  const parentResourceNode = [...(parentNode?.chain || [])].reverse().find((node) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].includes(String(node.nodeType || '').toLowerCase()));
+  if (!mergedFacets.teachingMode && parentModeNode) mergedFacets.teachingMode = String(parentModeNode.nodeType).toLowerCase();
+  if (!mergedFacets.instructorName && parentDoctorNode?.name) mergedFacets.instructorName = normalizeInstructorName(parentDoctorNode.name);
+  if (!mergedFacets.contentProviderName && parentProviderNode?.name) mergedFacets.contentProviderName = String(parentProviderNode.name).replace(/^مقدم\\s*الشروحات\\s*[-:：]?\\s*/i, '').trim();
+  if (!mergedFacets.section && parentResourceNode?.name) {
+    mergedFacets.section = parentResourceNode.name;
+    mergedFacets.sectionNodeType = String(parentResourceNode.nodeType || mergedFacets.sectionNodeType).toLowerCase();
+  }
   const hasStudyLevelContext = Boolean(mergedFacets.level || parentYearNode);
   const hasTermContext = Boolean(mergedFacets.term || parentTermNode);
   const hasSubjectContext = Boolean(mergedFacets.subject || parentHasSubject);
