@@ -8,6 +8,7 @@ import { getD1SchemaSql } from '../src/db/d1/migrations.js';
 import { all, get, run } from '../src/db/d1/core.js';
 import { addFolder, getFiles } from '../src/db/d1/registry.js';
 import { decodeArchiveMeta } from '../src/telegram/workerAdmin.js';
+import { buildProposedHierarchySegments, extractTelegramResourceDescriptor } from '../src/contentManager/classifier.js';
 import {
   ensureContentManagerSchema,
   executeOwnerApprovalDecision,
@@ -115,6 +116,55 @@ function createFakeBot({ fileContentsById = {} } = {}) {
     },
   };
 }
+
+test('Academic taxonomy: AI suggestions cannot bypass the canonical subject → teaching mode → presenter → resource path', () => {
+  const subject = {
+    id: 10,
+    name: 'التشريح (Anatomy)',
+    nodeType: 'subject',
+    chain: [
+      { id: 1, name: 'السنة الثانية', nodeType: 'year' },
+      { id: 2, name: 'الفصل الثاني', nodeType: 'term' },
+      { id: 3, name: 'CVS BLOCK', nodeType: 'block' },
+      { id: 10, name: 'التشريح (Anatomy)', nodeType: 'subject' },
+    ],
+  };
+  const tree = { byId: new Map([[10, subject]]) };
+  const segments = buildProposedHierarchySegments(
+    tree,
+    10,
+    {
+      teachingMode: 'theory',
+      instructorName: 'د. عارف عبد المغني',
+      section: 'فيديوهات',
+      sectionNodeType: 'video',
+    },
+    { proposedSegments: [{ name: 'فيديوهات', nodeType: 'video' }] },
+  );
+  assert.deepEqual(segments, [
+    { name: 'النظري', nodeType: 'theory' },
+    { name: 'د. عارف عبد المغني', nodeType: 'doctor' },
+    { name: 'فيديوهات', nodeType: 'video' },
+  ]);
+});
+
+test('Telegram animation media is recognized as a video resource', () => {
+  const descriptor = extractTelegramResourceDescriptor({
+    message_id: 901,
+    animation: {
+      file_id: 'animation_file_id',
+      file_unique_id: 'animation_unique_id',
+      file_name: 'lecture_animation.mp4',
+      mime_type: 'video/mp4',
+      file_size: 1024,
+    },
+    chat: { id: -100123, type: 'channel' },
+    caption: 'النظري دكتور المادة: د. عارف عبد المغني',
+  });
+  assert.equal(descriptor.detectedType, 'video');
+  assert.equal(descriptor.telegramStorageType, 'video');
+  assert.equal(descriptor.fileId, 'animation_file_id');
+});
 
 test('1. Strict Academic Structure Permissions: blocks AI and non-owners at the DB/service level while allowing the Platform Owner', async () => {
   const db = createSqliteD1();
