@@ -559,6 +559,28 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     });
   }
 
+  if (data.startsWith('cm_app_caption:')) {
+    const jobId = Number(data.split(':')[1]);
+    const row = await get(db, 'SELECT caption FROM ingestion_jobs WHERE id = ?', [jobId]);
+    const sourceText = String(row?.[0] || '').trim();
+    await ctx.answer();
+    if (!sourceText) return ctx.reply('ℹ️ لا يوجد نص أو وصف أصلي محفوظ لهذا الملف.');
+    const chunks = [];
+    let remaining = sourceText;
+    while (remaining.length > 3500) {
+      let cut = remaining.lastIndexOf('\\n', 3500);
+      if (cut < 1750) cut = 3500;
+      chunks.push(remaining.slice(0, cut));
+      remaining = remaining.slice(cut).replace(/^\\n+/, '');
+    }
+    if (remaining) chunks.push(remaining);
+    for (let index = 0; index < chunks.length; index++) {
+      const label = chunks.length > 1 ? ` (${index + 1}/${chunks.length})` : '';
+      await ctx.reply(`📝 <b>النص الأصلي للملف #${jobId}${label}</b>\\n<pre>${escapeContentManagerHtml(chunks[index])}</pre>`, { parse_mode: 'HTML' });
+    }
+    return null;
+  }
+
   if (data.startsWith('cm_app_edit:')) {
     const jobId = Number(data.split(':')[1]);
     ctx.userData.cm_proposal_edit = { jobId, field: null };
