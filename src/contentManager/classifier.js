@@ -1004,7 +1004,7 @@ export async function classifyAcademicResource({
   const batchContextText = String(batchContext?.context_text || '').trim();
   const hintFolderId = batchContext?.hint_folder_id ? Number(batchContext.hint_folder_id) : null;
 
-  const metadataCorpus = [
+  let metadataCorpus = [
     descriptor.originalFilename,
     descriptor.caption,
     descriptor.text,
@@ -1076,6 +1076,7 @@ export async function classifyAcademicResource({
       if (readable.length >= 20) {
         inspectedContentExcerpt = readable;
         const enrichedCorpus = `${metadataCorpus}\n${readable}`;
+        metadataCorpus = enrichedCorpus;
         facets = extractBilingualAcademicFacets(enrichedCorpus, descriptor.detectedType);
         detMatch = matchExistingHierarchyDeterministically(tree, enrichedCorpus, facets, hintFolderId);
 
