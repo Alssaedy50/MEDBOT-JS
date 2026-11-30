@@ -922,9 +922,17 @@ function normalizeContentProviderName(value) {
 
 function extractContentProviderName(text) {
   const source = String(text || '');
-  const match = source.match(/(?:مقدم\s*الشروحات|مقدم\s*الشرح|مصدر\s*المحتوى|جهة\s*المحتوى|content\s*provider|source\s*name)\s*[:：-]\s*([^\r\n]+)/iu);
-  if (!match?.[1]) return null;
-  return normalizeContentProviderName(match[1]);
+  const explicit = source.match(/(?:مقدم\s*الشروحات|مقدم\s*الشرح|مصدر\s*المحتوى|جهة\s*المحتوى|content\s*provider|source\s*name)\s*[:：-]\s*([^\r\n]+)/iu);
+  if (explicit?.[1]) return normalizeContentProviderName(explicit[1]);
+
+  // Source/committee hashtags are useful provenance, but ordinary academic
+  // tags such as #CVS or #Anatomy must never be mistaken for a presenter.
+  const tagged = source.match(/#((?:اللجنة_العلمية|مقدم_الشروحات|مصدر_المحتوى|المصدر)_[\p{L}\p{N}_-]+)/iu);
+  if (tagged?.[1]) return normalizeContentProviderName(tagged[1].replace(/_/g, ' '));
+
+  const committee = source.match(/(?:^|[\s#])(اللجنة\s+العلمية(?:\s+دفعة\s*\d+)?)(?=$|[\s،,])/iu);
+  if (committee?.[1]) return normalizeContentProviderName(committee[1]);
+  return null;
 }
 
 function normalizeTeachingMode(value) {
