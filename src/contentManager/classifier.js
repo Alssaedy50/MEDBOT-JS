@@ -1225,7 +1225,7 @@ export async function classifyAcademicResource({
   const matchedResourceNode = [...matchedChain].reverse().find((node) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].includes(String(node.nodeType || '').toLowerCase()));
   if (!mergedFacets.teachingMode && matchedModeNode) mergedFacets.teachingMode = String(matchedModeNode.nodeType).toLowerCase();
   if (!mergedFacets.instructorName && matchedDoctorNode?.name) mergedFacets.instructorName = normalizeInstructorName(matchedDoctorNode.name);
-  if (!mergedFacets.contentProviderName && matchedProviderNode?.name) mergedFacets.contentProviderName = String(matchedProviderNode.name).replace(/^مقدم\\s*الشروحات\\s*[-:：]?\\s*/i, '').trim();
+  if (!mergedFacets.contentProviderName && matchedProviderNode?.name) mergedFacets.contentProviderName = String(matchedProviderNode.name).replace(/^مقدم\s*الشروحات\s*[-:：]?\s*/i, '').trim();
   if (!mergedFacets.section && matchedResourceNode?.name) {
     mergedFacets.section = matchedResourceNode.name;
     mergedFacets.sectionNodeType = String(matchedResourceNode.nodeType || mergedFacets.sectionNodeType).toLowerCase();
@@ -1274,7 +1274,7 @@ export async function classifyAcademicResource({
   const parentResourceNode = [...(parentNode?.chain || [])].reverse().find((node) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].includes(String(node.nodeType || '').toLowerCase()));
   if (!mergedFacets.teachingMode && parentModeNode) mergedFacets.teachingMode = String(parentModeNode.nodeType).toLowerCase();
   if (!mergedFacets.instructorName && parentDoctorNode?.name) mergedFacets.instructorName = normalizeInstructorName(parentDoctorNode.name);
-  if (!mergedFacets.contentProviderName && parentProviderNode?.name) mergedFacets.contentProviderName = String(parentProviderNode.name).replace(/^مقدم\\s*الشروحات\\s*[-:：]?\\s*/i, '').trim();
+  if (!mergedFacets.contentProviderName && parentProviderNode?.name) mergedFacets.contentProviderName = String(parentProviderNode.name).replace(/^مقدم\s*الشروحات\s*[-:：]?\s*/i, '').trim();
   if (!mergedFacets.section && parentResourceNode?.name) {
     mergedFacets.section = parentResourceNode.name;
     mergedFacets.sectionNodeType = String(parentResourceNode.nodeType || mergedFacets.sectionNodeType).toLowerCase();
