@@ -215,14 +215,22 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
   const t1 = await addFolder(db, y2, 'الفصل الأول', 'term');
   const cvs = await addFolder(db, t1, 'بلوك القلب والأوعية الدموية (CVS)', 'block');
   const patho = await addFolder(db, cvs, 'علم الأمراض (Pathology)', 'subject');
-  const pathoLectures = await addFolder(db, patho, 'محاضرات', 'document');
-  const pathoMcq = await addFolder(db, patho, 'بنوك أسئلة واختبارات', 'mcq');
+  const pathoTheory = await addFolder(db, patho, 'النظري', 'theory');
+  const pathoPractical = await addFolder(db, patho, 'العملي', 'practical');
+  const pathoDoctor = await addFolder(db, pathoTheory, 'د. محمود الصالحي', 'doctor');
+  await addFolder(db, pathoPractical, 'د. محمود الصالحي', 'doctor');
+  const pathoLectures = await addFolder(db, pathoDoctor, 'محاضرات', 'document');
+  const pathoMcq = await addFolder(db, pathoDoctor, 'بنوك أسئلة واختبارات', 'mcq');
   const anat = await addFolder(db, cvs, 'التشريح (Anatomy)', 'subject');
-  const anatAudio = await addFolder(db, anat, 'تسجيلات صوتية', 'audio');
+  const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
+  const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
+  const anatDoctor = await addFolder(db, anatTheory, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, anatPractical, 'د. عارف عبد المغني', 'doctor');
+  const anatAudio = await addFolder(db, anatDoctor, 'تسجيلات صوتية', 'audio');
 
   const bot = createFakeBot({
     fileContentsById: {
-      file_ambiguous_scan: 'Second Year Semester 1 Cardiovascular Block Pathology Lecture 4 Myocardial Infarction',
+      file_ambiguous_scan: 'Second Year Semester 1 Cardiovascular Block Pathology theory Lecturer: Dr Mahmoud Al-Salehi Lecture 4 Myocardial Infarction',
     },
   });
 
@@ -238,7 +246,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
         mime_type: 'application/pdf',
         file_size: 102400,
       },
-      caption: 'Year 2 Semester 1 Cardiovascular Pathology Lecture 1',
+      caption: 'Year 2 Semester 1 Cardiovascular Pathology النظري دكتور المادة: د. محمود الصالحي Lecture 1',
     },
     {
       message_id: 102,
@@ -250,7 +258,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
         mime_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
         file_size: 204800,
       },
-      caption: 'السنة الثانية الفصل الأول بلوك القلب باثولوجي محاضرات',
+      caption: 'السنة الثانية الفصل الأول بلوك القلب باثولوجي النظري دكتور المادة: د. محمود الصالحي محاضرات',
     },
     {
       message_id: 103,
@@ -262,7 +270,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
         mime_type: 'audio/mpeg',
         file_size: 512000,
       },
-      caption: 'تسجيل تشريح القلب السنة الثانية الفصل الأول بلوك القلب',
+      caption: 'تسجيل تشريح القلب السنة الثانية الفصل الأول بلوك القلب النظري دكتور المادة: د. عارف عبد المغني',
     },
     {
       message_id: 104,
@@ -274,7 +282,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
         mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         file_size: 84000,
       },
-      caption: 'بنك أسئلة باثولوجي بلوك القلب السنة الثانية الفصل الأول',
+      caption: 'بنك أسئلة باثولوجي بلوك القلب السنة الثانية الفصل الأول النظري دكتور المادة: د. محمود الصالحي',
     },
     {
       message_id: 105,
@@ -345,7 +353,9 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
   assert.ok(decoded, 'Archive post must carry recoverable MEDBOT_META');
   assert.equal(decoded.c[0][0], 'السنة الثانية');
   assert.equal(decoded.c[3][0], 'علم الأمراض (Pathology)');
-  assert.equal(decoded.c[4][0], 'محاضرات');
+  assert.equal(decoded.c[4][0], 'النظري');
+  assert.equal(decoded.c[5][0], 'د. محمود الصالحي');
+  assert.equal(decoded.c[6][0], 'محاضرات');
 });
 
 test('3. Duplicate Prevention & Self-Archive Loop Protection', async () => {
@@ -443,7 +453,7 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
         file_name: 'Year_3_Pharmacology_Lecture_1_Autonomic.pdf',
         mime_type: 'application/pdf',
       },
-      caption: 'السنة الثالثة الفصل الأول علم الأدوية محاضرات 1',
+      caption: 'السنة الثالثة الفصل الأول علم الأدوية النظري دكتور المادة: د. أحمد الحكيمي محاضرات 1',
     },
     {
       message_id: 402,
@@ -454,7 +464,7 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
         file_name: 'Year_3_Pharmacology_Lecture_2_Cholinergic.pdf',
         mime_type: 'application/pdf',
       },
-      caption: 'السنة الثالثة الفصل الأول علم الأدوية محاضرات 2',
+      caption: 'السنة الثالثة الفصل الأول علم الأدوية النظري دكتور المادة: د. أحمد الحكيمي محاضرات 2',
     },
   ];
 
