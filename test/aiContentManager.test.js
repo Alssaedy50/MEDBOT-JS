@@ -148,6 +148,27 @@ test('Academic taxonomy: AI suggestions cannot bypass the canonical subject → 
   ]);
 });
 
+test('Academic taxonomy: other explanation providers get a separate presenter folder', () => {
+  const subject = {
+    id: 20,
+    name: 'علم الأنسجة (Histology)',
+    nodeType: 'subject',
+    chain: [{ id: 20, name: 'علم الأنسجة (Histology)', nodeType: 'subject' }],
+  };
+  const tree = { byId: new Map([[20, subject]]), nodes: [subject] };
+  const segments = buildProposedHierarchySegments(tree, 20, {
+    teachingMode: 'practical',
+    contentProviderName: 'اللجنة العلمية دفعة 15',
+    section: 'تفريغات نصية',
+    sectionNodeType: 'transcripts',
+  });
+  assert.deepEqual(segments, [
+    { name: 'العملي', nodeType: 'practical' },
+    { name: 'مقدم الشروحات - اللجنة العلمية دفعة 15', nodeType: 'content_provider' },
+    { name: 'تفريغات نصية', nodeType: 'transcripts' },
+  ]);
+});
+
 test('Telegram animation media is recognized as a video resource', () => {
   const descriptor = extractTelegramResourceDescriptor({
     message_id: 901,
