@@ -103,6 +103,7 @@ import {
   ensureContentManagerSchema,
   handleContentManagerCallback,
   handleContentManagerChannelPost,
+  handleContentManagerOwnerMessage,
   ingestTelegramAcademicMessage,
   isDedicatedContentManagerMode,
   isStrictPlatformOwner,
@@ -367,6 +368,10 @@ async function dispatchTelegramUpdate(update, { env }) {
 
   const handlers = {
     command: async (ctx) => {
+      const proposalEditReply = /^\/cancel$/i.test(String(ctx.text || '').trim())
+        ? await handleContentManagerOwnerMessage(ctx, bot, env)
+        : null;
+      if (proposalEditReply) return proposalEditReply;
       clearPendingStates(ctx.userData);
 
       const command = String(ctx.text).trim().split(/\s+/, 1)[0].split('@', 1)[0].slice(1);
@@ -1205,8 +1210,13 @@ async function dispatchTelegramUpdate(update, { env }) {
   }
 
   handlers.message = async (ctx) => {
+    const proposalEditReply = await handleContentManagerOwnerMessage(ctx, bot, env);
+    if (proposalEditReply) return proposalEditReply;
+
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      if (isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat))) {
+      const forwardedOrigin = ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || null;
+      const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat)) || (forwardedOrigin && (await isConfiguredInputGroup(ctx.db, forwardedOrigin)));
+      if (configuredInput) {
         await ingestTelegramAcademicMessage({
           db: ctx.db,
           bot,
@@ -1215,6 +1225,11 @@ async function dispatchTelegramUpdate(update, { env }) {
           updateId: update?.update_id ?? null,
           notifyOwnerChatOnAutoInsert: false,
         });
+      } else if (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env)) {
+        return ctx.reply(
+          '⚠️ لم تتم معالجة هذا الملف لأن المجموعة الحالية غير مسجلة كمصدر إدخال. اربط المجموعة من إعدادات مدير المحتوى ثم أعد إرسال الملف.',
+          { parse_mode: 'HTML' },
+        );
       }
       return null;
     }
@@ -1432,10 +1447,10 @@ async function dispatchTelegramUpdate(update, { env }) {
   };
 
   handlers.media = async (ctx) => {
-    if (ctx.message?.is_automatic_forward) return null;
-
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      if (isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat))) {
+      const forwardedOrigin = ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || null;
+      const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat)) || (forwardedOrigin && (await isConfiguredInputGroup(ctx.db, forwardedOrigin)));
+      if (configuredInput) {
         await ingestTelegramAcademicMessage({
           db: ctx.db,
           bot,
@@ -1444,6 +1459,11 @@ async function dispatchTelegramUpdate(update, { env }) {
           updateId: update?.update_id ?? null,
           notifyOwnerChatOnAutoInsert: false,
         });
+      } else if (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env)) {
+        return ctx.reply(
+          '⚠️ لم تتم معالجة هذا الملف لأن المجموعة الحالية غير مسجلة كمصدر إدخال. اربط المجموعة من إعدادات مدير المحتوى ثم أعد إرسال الملف.',
+          { parse_mode: 'HTML' },
+        );
       }
       return null;
     }

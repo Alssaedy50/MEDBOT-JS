@@ -119,39 +119,36 @@ export async function isOwnArchiveMessage(db, message, env = {}) {
  *  - Explicitly registered channels/groups in `ingestion_sources`
  *  - Multi-channel/group mode (`allow_any_input_channel`, enabled by default unless `input_strict_whitelist === '1'` or an explicit `env.INPUT_CHANNEL_ID` is locked with `STRICT_INPUT_CHANNEL=1`).
  */
-export async function isAuthorizedInputSource(db, { chat, from }, env = {}) {
+export async function isAuthorizedInputSource(db, { chat, from, forwardChat = null }, env = {}) {
   await ensureContentManagerSchema(db);
   const chatId = String(chat?.id ?? '');
   const chatUsername = chat?.username ? `@${chat.username}`.toLowerCase() : '';
   const chatType = String(chat?.type || 'private');
+  const sourceChat = forwardChat && (forwardChat.id || forwardChat.username) ? forwardChat : chat;
+  const sourceChatId = String(sourceChat?.id ?? chatId);
+  const sourceChatUsername = sourceChat?.username ? `@${sourceChat.username}`.toLowerCase() : (forwardChat ? '' : chatUsername);
 
-  // Never allow the Archive Channel as an input source
+  // Never allow the Archive Channel either as the delivery chat or forwarded origin.
   const archiveChannel = (await resolveWorkerArchiveChannelAsync(db, env)).toLowerCase();
-  if (archiveChannel && (archiveChannel === chatId || (chatUsername && archiveChannel === chatUsername))) {
-    return false;
-  }
+  if (
+    archiveChannel &&
+    [chatId, sourceChatId, chatUsername, sourceChatUsername].some((value) => value && archiveChannel === String(value).toLowerCase())
+  ) return false;
 
-  // Private chat: only the Platform Owner is authorized
-  if (chatType === 'private') {
-    return isStrictPlatformOwner(db, from?.id ?? chat?.id, env);
-  }
+  // Private chat: only the Platform Owner is authorized.
+  if (chatType === 'private') return isStrictPlatformOwner(db, from?.id ?? chat?.id, env);
 
-  // Check explicit configured input channel in env or settings
+  // Automatic forwards arrive in a discussion group; authorize against the
+  // original channel when that channel is a registered input source.
   const envInput = normalizeChatIdentifier(env?.INPUT_CHANNEL_ID || env?.MEDBOT_INPUT_CHANNEL || '').toLowerCase();
   const settingRow = await get(
     db,
     "SELECT value FROM settings WHERE key = 'input_channel_id' LIMIT 1",
   ).catch(() => null);
   const settingInput = normalizeChatIdentifier(settingRow?.[0] || '').toLowerCase();
+  if (envInput && (envInput === sourceChatId.toLowerCase() || (sourceChatUsername && envInput === sourceChatUsername))) return true;
+  if (settingInput && (settingInput === sourceChatId.toLowerCase() || (sourceChatUsername && settingInput === sourceChatUsername))) return true;
 
-  if (envInput && (envInput === chatId || (chatUsername && envInput === chatUsername))) {
-    return true;
-  }
-  if (settingInput && (settingInput === chatId || (chatUsername && settingInput === chatUsername))) {
-    return true;
-  }
-
-  // Check `ingestion_sources` table
   const collegeId = String(env?.COLLEGE_ID || 'default');
   const rows = await all(
     db,
@@ -159,13 +156,15 @@ export async function isAuthorizedInputSource(db, { chat, from }, env = {}) {
     [collegeId],
   ).catch(() => []);
   for (const [savedChatId, enabled] of rows) {
-    const normSaved = String(savedChatId || '').toLowerCase();
-    if (normSaved === chatId || (chatUsername && normSaved === chatUsername)) {
-      return Number(enabled) === 1;
-    }
+    const normalized = String(savedChatId || '').toLowerCase();
+    if (
+      normalized === sourceChatId.toLowerCase() ||
+      (sourceChatUsername && normalized === sourceChatUsername) ||
+      normalized === chatId.toLowerCase() ||
+      (chatUsername && normalized === chatUsername)
+    ) return Number(enabled) === 1;
   }
 
-  // Check if strict whitelist mode is enforced
   const strictRow = await get(
     db,
     "SELECT value FROM settings WHERE key = 'input_strict_whitelist' LIMIT 1",
@@ -174,12 +173,7 @@ export async function isAuthorizedInputSource(db, { chat, from }, env = {}) {
     String(strictRow?.[0] ?? '') === '1' ||
     String(env?.STRICT_INPUT_CHANNEL ?? '') === '1' ||
     Boolean(envInput && String(env?.STRICT_INPUT_CHANNEL ?? '') !== '0' && rows.length === 0 && !settingInput && env?.STRICT_INPUT_CHANNEL !== undefined);
-
-  if (isStrict) {
-    return false;
-  }
-
-  // If a sender user is present in a group/supergroup and is the owner, or if it's a channel/group post in multi-source mode
+  if (isStrict) return false;
   return true;
 }
 
@@ -429,6 +423,9 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     meta.block ? `🧩 البلوك: <b>${esc(meta.block)}</b>` : '',
     meta.subject ? `📚 المادة: <b>${esc(meta.subject)}</b>` : '',
     meta.section ? `📂 القسم: <b>${esc(meta.section)}</b>` : '',
+    meta.teachingMode ? `📖 نوع القسم: <b>${meta.teachingMode === 'practical' ? 'العملي' : 'النظري'}</b>` : '',
+    meta.instructorName ? `👨‍🏫 الدكتور: <b>${esc(meta.instructorName)}</b>` : '',
+    meta.contentProviderName ? `🧑‍🏫 مقدم الشروحات/المصدر: <b>${esc(meta.contentProviderName)}</b>` : '',
     meta.subjectConflict ? `⚠️ <b>تعارض المادة:</b> <b>${esc(meta.subjectConflict.explicitSubject)}</b> مقابل <b>${esc(meta.subjectConflict.pathSubject)}</b>` : '',
   ].filter(Boolean);
 
@@ -453,6 +450,7 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     '',
     `🧭 <b>الوجهة المقترحة:</b>\n<code>${esc(proposal.proposedPathDisplay)}</code>`,
     `⚠️ <b>سبب إيقاف الإدراج التلقائي:</b>\n${esc(proposal.reason)}`,
+    '🧭 إذا كانت المادة أو اسم الدكتور أو نوع الملف أو الوجهة غير صحيحة، اختر «استكمال المعلومات وتعديل الأسماء». سيطلب منك البوت كل معلومة على حدة، ولن ينشئ أي قسم قبل اعتمادك.',
     batchPendingCount > 1
       ? `\n📦 <b>دفعة نشطة:</b> يوجد <b>${batchPendingCount}</b> ملفات معلقة في هذه الدفعة.`
       : '',
@@ -460,40 +458,48 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     .filter(Boolean)
     .join('\n');
 
-  const rows = [
-    [
+  const hasSafeProposal = Array.isArray(classification?.proposedSegments) && classification.proposedSegments.length > 0;
+  const rows = [];
+  if (hasSafeProposal) {
+    rows.push([
       {
         text: '✅ اعتماد إنشاء المسار وإدراج الملف',
         callback_data: `cm_app_create:${job.id}`,
       },
-    ],
-    [
+    ]);
+    rows.push([
       {
         text: '📦 اعتماد المسار وإدراج كل ملفات الدفعة المماثلة',
         callback_data: `cm_app_batch_create:${job.id}`,
       },
-    ],
-    [
-      {
-        text: '📂 اختيار قسم موجود يدوياً',
-        callback_data: `cm_app_pick:${job.id}:0`,
-      },
-      {
-        text: '📋 قائمة الدفعات المعلقة',
-        callback_data: 'cm_approvals',
-      },
-    ],
-    [
-      {
-        text: '⏳ تأجيل',
-        callback_data: `cm_app_postpone:${job.id}`,
-      },
-      {
-        text: '❌ رفض',
-        callback_data: `cm_app_reject:${job.id}`,
-      },
-    ],
-  ];
+    ]);
+  }
+  rows.push([
+    {
+      text: '🧭 استكمال المعلومات وتعديل الأسماء',
+      callback_data: `cm_app_edit:${job.id}`,
+    },
+    {
+      text: '📂 اختيار قسم موجود',
+      callback_data: `cm_app_pick:${job.id}:0`,
+    },
+  ]);
+  rows.push([
+    {
+      text: '📋 قائمة الدفعات المعلقة',
+      callback_data: 'cm_approvals',
+    },
+  ]);
+  rows.push([
+    {
+      text: '⏳ تأجيل',
+      callback_data: `cm_app_postpone:${job.id}`,
+    },
+    {
+      text: '❌ رفض',
+      callback_data: `cm_app_reject:${job.id}`,
+    },
+  ]);
 
   try {
     const sent = await bot.sendMessage(ownerId, text, {
@@ -674,7 +680,8 @@ export async function ingestTelegramAcademicMessage({
   // 2. Source Authorization Check
   const chat = message.chat || {};
   const from = message.from || null;
-  const authorized = await isAuthorizedInputSource(db, { chat, from }, env);
+  const forwardChat = message.forward_from_chat || message.forward_origin?.chat || null;
+  const authorized = await isAuthorizedInputSource(db, { chat, from, forwardChat }, env);
   if (!authorized) {
     await recordContentManagerAudit(db, {
       actorId: from?.id ?? null,
@@ -682,8 +689,16 @@ export async function ingestTelegramAcademicMessage({
       action: 'security.unauthorized_input_source_ignored',
       targetType: 'chat',
       targetId: chat?.id ?? null,
-      details: { chatTitle: chat?.title || null, chatType: chat?.type || null },
+      details: { chatTitle: chat?.title || null, chatType: chat?.type || null, messageId: message.message_id ?? null, updateId },
     });
+    const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+    if (ownerId && bot?.sendMessage) {
+      await bot.sendMessage(
+        ownerId,
+        `🔒 <b>وصلت رسالة من مصدر غير مسجل، ولم تتم معالجتها.</b>\\nالمصدر: <b>${esc(chat?.title || chat?.username || chat?.id || 'غير معروف')}</b>\\nرقم الرسالة: <code>${esc(message.message_id ?? 'غير متاح')}</code>\\nاربط القناة/المجموعة من إعدادات مصادر الإدخال ثم أعد إرسال الملف.`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
     return { ok: false, status: 'unauthorized_source', reason: 'unauthorized_channel_or_user' };
   }
 
@@ -696,6 +711,7 @@ export async function ingestTelegramAcademicMessage({
       (Array.isArray(message.photo) && message.photo.length) ||
       message.video ||
       message.video_note ||
+      message.animation ||
       message.audio ||
       message.voice,
   );
@@ -716,7 +732,35 @@ export async function ingestTelegramAcademicMessage({
   }
 
   const descriptor = extractTelegramResourceDescriptor(message);
+  if (descriptor) {
+    descriptor.forwardChatTitle = String(forwardChat?.title || forwardChat?.username || '').trim();
+    descriptor.text = String(message.text || descriptor.text || '').trim();
+  }
   if (!descriptor) {
+    const updateFields = Object.keys(message).filter((key) =>
+      ['document', 'photo', 'video', 'video_note', 'animation', 'audio', 'voice', 'sticker', 'text', 'caption'].includes(key)
+    );
+    await recordContentManagerAudit(db, {
+      actorId: from?.id ?? null,
+      actorRole: 'system',
+      action: 'ai_content.unsupported_update',
+      targetType: 'telegram_message',
+      targetId: message.message_id ?? updateId,
+      details: {
+        updateId,
+        chatId: chat?.id ?? null,
+        chatTitle: chat?.title || null,
+        messageFields: updateFields,
+      },
+    });
+    const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+    if (ownerId && bot?.sendMessage) {
+      await bot.sendMessage(
+        ownerId,
+        `⚠️ <b>وصلت رسالة إلى قناة الإدخال ولم تُستوعب.</b>\nرقم الرسالة: <code>${esc(message.message_id ?? 'غير متاح')}</code>\nالحقول المكتشفة: <code>${esc(updateFields.join(', ') || 'غير معروف')}</code>\nلم يتم حذفها أو إدراجها. راجع نوع الرسالة أو أرسلها كملف (Document/Video/Audio).`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
     return { ok: false, status: 'ignored', reason: 'no_extractable_resource' };
   }
   const sourceDescription = [descriptor.caption, descriptor.text]
@@ -789,6 +833,14 @@ export async function ingestTelegramAcademicMessage({
         duplicateOfContentId: dup.duplicateOfContentId,
       },
     });
+    const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+    if (ownerId && bot?.sendMessage) {
+      await bot.sendMessage(
+        ownerId,
+        `♻️ <b>تم استلام ملف لكنه صُنّف كمكرر.</b>\nالمهمة: <code>#${dupJobId}</code>\nالملف: <code>${esc(descriptor.originalFilename)}</code>\nالسبب: <code>${esc(dup.reason)}</code>\nالمورد السابق: <b>${esc(dup.existingTitle || 'غير محدد')}</b>\nلم يُدرج الملف مرة أخرى.`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
     return {
       ok: true,
       status: 'duplicate',
@@ -884,6 +936,14 @@ export async function ingestTelegramAcademicMessage({
             jobId,
           ],
         );
+        const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+        if (ownerId && bot?.sendMessage) {
+          await bot.sendMessage(
+            ownerId,
+            `♻️ <b>تم استلام ملف لكنه مطابق لمورد موجود في القسم.</b>\nالمهمة: <code>#${jobId}</code>\nالملف: <code>${esc(descriptor.originalFilename)}</code>\nالعنوان المطابق: <b>${esc(folderDup.existingTitle || classification.cleanTitle)}</b>`,
+            { parse_mode: 'HTML' },
+          ).catch(() => {});
+        }
         return {
           ok: true,
           status: 'duplicate',
@@ -1032,6 +1092,14 @@ export async function ingestTelegramAcademicMessage({
       details: { error: errMsg },
     });
 
+    const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+    if (ownerId && bot?.sendMessage) {
+      await bot.sendMessage(
+        ownerId,
+        `❌ <b>فشلت معالجة ملف وارد ولم يتم إدراجه.</b>\nالمهمة: <code>#${jobId}</code>\nالملف: <code>${esc(descriptor.originalFilename)}</code>\nالخطأ: <code>${esc(errMsg)}</code>\nيمكنك مراجعة «المهام الفاشلة» وإعادة المحاولة.`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
     return {
       ok: false,
       status: 'failed',
@@ -1464,6 +1532,58 @@ export async function executeOwnerApprovalDecision(
     [Number(id)],
   );
 
+  const hasCompleteAcademicMetadata = (meta) =>
+    Boolean(
+      meta?.level &&
+      meta?.term &&
+      meta?.subject &&
+      ['theory', 'practical'].includes(String(meta?.teachingMode || '').toLowerCase()) &&
+      (meta?.instructorName || meta?.contentProviderName) &&
+      meta?.section,
+    );
+
+  const hasCompleteAcademicFolderPath = async (folderId, meta = {}) => {
+    const chain = await all(
+      db,
+      `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
+         SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
+         UNION ALL
+         SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
+         FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
+       )
+       SELECT id, parent_id, name, node_type FROM folder_chain`,
+      [Number(folderId)],
+    ).catch(() => []);
+    const types = new Set(chain.map((row) => String(row?.[3] || '').toLowerCase()));
+    const year = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'year');
+    const subject = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'subject');
+    const expectedPresenters = [
+      meta?.instructorName ? { name: String(meta.instructorName), nodeType: 'doctor' } : null,
+      meta?.contentProviderName ? { name: `مقدم الشروحات - ${String(meta.contentProviderName).replace(/^مقدم\s*الشروحات\s*[-:：]?\s*/i, '').trim()}`, nodeType: 'content_provider' } : null,
+    ].filter(Boolean);
+    if (!year || !subject || !expectedPresenters.length || !types.has('term')) return false;
+
+    const terms = await all(db, 'SELECT id FROM folders WHERE parent_id = ? AND node_type = ?', [Number(year[0]), 'term']).catch(() => []);
+    const modes = await all(db, 'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)', [Number(subject[0]), 'theory', 'practical']).catch(() => []);
+    if (terms.length < 2 || !modes.some((row) => row[1] === 'theory') || !modes.some((row) => row[1] === 'practical')) return false;
+
+    const presenterChecks = await Promise.all(expectedPresenters.flatMap((presenter) =>
+      modes.map(async (mode) => {
+        const rows = await all(
+          db,
+          'SELECT id FROM folders WHERE parent_id = ? AND node_type = ? AND name = ? LIMIT 1',
+          [Number(mode[0]), presenter.nodeType, presenter.name],
+        ).catch(() => []);
+        return rows.length > 0;
+      })
+    ));
+    const allPresentersExist = presenterChecks.length > 0 && presenterChecks.every(Boolean);
+    return Boolean(
+      allPresentersExist &&
+      ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].some((type) => types.has(type))
+    );
+  };
+
   if (action === 'postpone') {
     await run(
       db,
@@ -1516,6 +1636,9 @@ export async function executeOwnerApprovalDecision(
     if (!folderRow) {
       return { ok: false, text: '⚠️ القسم المختار غير موجود.' };
     }
+    if (!(await hasCompleteAcademicFolderPath(fid, extractedMetadata))) {
+      return { ok: false, status: 'incomplete_destination', text: '⚠️ الوجهة المختارة لا تطابق الهيكل المعتمد. يجب أن تحتوي على المادة ← النظري/العملي ← الدكتور/مقدم الشروحات ← فئة المحتوى. اختر قسماً مكتملاً أو استكمل إنشاء المسار.' };
+    }
     const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
       jobId: id,
       folderId: fid,
@@ -1547,6 +1670,9 @@ export async function executeOwnerApprovalDecision(
   }
 
   if (action === 'approve_create' || action === 'approve_batch_create') {
+    if (!hasCompleteAcademicMetadata(extractedMetadata)) {
+      return { ok: false, status: 'needs_owner_input', text: '⚠️ لا يمكن اعتماد هذا المسار بعد. أكمل اسم المادة، وحدد النظري/العملي، وأدخل اسم الدكتور أو مقدم الشروحات، وتأكد من تحديد فئة المحتوى.' };
+    }
     const closestParentId = propRow ? Number(propRow[1] || 0) : 0;
     let segments = [];
     try {
@@ -1560,6 +1686,30 @@ export async function executeOwnerApprovalDecision(
         status: 'manual_routing_required',
         text: '⚠️ لا يمكن إنشاء مسار تلقائياً لأن التصنيف لا يحتوي على عقد مقترحة آمنة. استخدم «اختيار قسم موجود يدوياً» لحسم الوجهة أولاً.',
       };
+    }
+
+    let siblingJobs = [];
+    if (action === 'approve_batch_create') {
+      siblingJobs = await all(
+        db,
+        `SELECT id, file_id, original_filename, detected_type, clean_title, extracted_metadata
+         FROM ingestion_jobs
+         WHERE batch_id = ? AND status = 'pending_approval' AND id != ?
+         ORDER BY sequence_no ASC, id ASC`,
+        [String(batchId), Number(id)],
+      );
+      const incompleteSibling = siblingJobs.find((sJob) => {
+        let siblingMeta = {};
+        try { siblingMeta = sJob[5] ? JSON.parse(sJob[5]) : {}; } catch { siblingMeta = {}; }
+        return !hasCompleteAcademicMetadata(siblingMeta) ||
+          String(siblingMeta.subject || '') !== String(extractedMetadata.subject || '') ||
+          String(siblingMeta.teachingMode || '') !== String(extractedMetadata.teachingMode || '') ||
+          String(siblingMeta.section || '') !== String(extractedMetadata.section || '') ||
+          String(siblingMeta.instructorName || siblingMeta.contentProviderName || '') !== String(extractedMetadata.instructorName || extractedMetadata.contentProviderName || '');
+      });
+      if (incompleteSibling) {
+        return { ok: false, status: 'batch_review_required', text: `⚠️ لا يمكن اعتماد الدفعة كلها لأن الملف #${incompleteSibling[0]} لا يملك بيانات أكاديمية مكتملة أو لا يطابق المادة/النظري-العملي. اعتمد الملف الحالي منفرداً ثم راجع بقية الملفات.` };
+      }
     }
 
     const created = await ownerCreateAcademicHierarchyChain(db, env, {
@@ -1592,15 +1742,6 @@ export async function executeOwnerApprovalDecision(
 
     let batchInsertedCount = 1;
     if (action === 'approve_batch_create') {
-      // Find all other pending jobs in the same batch (or with the same proposed path) in sequential order
-      const siblingJobs = await all(
-        db,
-        `SELECT id, file_id, original_filename, detected_type, clean_title, extracted_metadata
-         FROM ingestion_jobs
-         WHERE batch_id = ? AND status = 'pending_approval' AND id != ?
-         ORDER BY sequence_no ASC, id ASC`,
-        [String(batchId), Number(id)],
-      );
       for (const sJob of siblingJobs) {
         let sMeta = {};
         try {
@@ -1628,7 +1769,28 @@ export async function executeOwnerApprovalDecision(
       }
     }
 
-    const pathDisplay = propRow?.[3] || segments.map((s) => s.name).join(' / ');
+    const pathRows = await all(
+      db,
+      `WITH RECURSIVE folder_chain(id, parent_id, name, depth) AS (
+         SELECT id, parent_id, name, 0 FROM folders WHERE id = ?
+         UNION ALL
+         SELECT f.id, f.parent_id, f.name, fc.depth + 1
+         FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
+       )
+       SELECT name FROM folder_chain ORDER BY depth DESC`,
+      [Number(leafFolderId)],
+    ).catch(() => []);
+    const persistedPath = pathRows
+      .map((row) => String(row?.[0] ?? '').trim())
+      .filter((name) => name && !/^(undefined|null)$/i.test(name));
+    const proposedPath = String(propRow?.[3] || '')
+      .split('/')
+      .map((part) => part.trim())
+      .filter((part) => part && !/^(undefined|null)$/i.test(part))
+      .join(' / ');
+    const pathDisplay = persistedPath.length
+      ? persistedPath.join(' / ')
+      : proposedPath || segments.map((s) => String(s?.name || '').trim()).filter(Boolean).join(' / ') || `القسم #${leafFolderId}`;
     return {
       ok: true,
       status: 'inserted',

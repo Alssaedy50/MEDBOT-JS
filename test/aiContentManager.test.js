@@ -8,6 +8,7 @@ import { getD1SchemaSql } from '../src/db/d1/migrations.js';
 import { all, get, run } from '../src/db/d1/core.js';
 import { addFolder, getFiles } from '../src/db/d1/registry.js';
 import { decodeArchiveMeta } from '../src/telegram/workerAdmin.js';
+import { buildProposedHierarchySegments, extractTelegramResourceDescriptor } from '../src/contentManager/classifier.js';
 import {
   ensureContentManagerSchema,
   executeOwnerApprovalDecision,
@@ -116,6 +117,102 @@ function createFakeBot({ fileContentsById = {} } = {}) {
   };
 }
 
+test('Legacy hierarchy repair: owner approval adds the missing term, teaching branch, and mirrored doctor folder', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const year = await addFolder(db, 0, 'السنة الثانية', 'year');
+  const term = await addFolder(db, year, 'الفصل الأول', 'term');
+  const subject = await addFolder(db, term, 'التشريح (Anatomy)', 'subject');
+  const theory = await addFolder(db, subject, 'النظري', 'theory');
+  const doctor = await addFolder(db, theory, 'د. عارف عبد المغني', 'doctor');
+
+  await ownerCreateAcademicHierarchyChain(db, env, {
+    ownerId: 1001,
+    actorRole: 'owner',
+    parentFolderId: doctor,
+    segments: [{ name: 'فيديوهات', nodeType: 'video' }],
+  });
+
+  const terms = await all(db, 'SELECT name FROM folders WHERE parent_id = ? AND node_type = ?', [year, 'term']);
+  assert.equal(terms.length, 2);
+  const modes = await all(db, 'SELECT id, node_type FROM folders WHERE parent_id = ?', [subject]);
+  assert.deepEqual(modes.map((row) => row[1]).sort(), ['practical', 'theory']);
+  const practical = modes.find((row) => row[1] === 'practical');
+  const practicalDoctor = await get(db, 'SELECT id FROM folders WHERE parent_id = ? AND node_type = ? AND name = ?', [Number(practical[0]), 'doctor', 'د. عارف عبد المغني']);
+  assert.ok(practicalDoctor, 'The existing teacher is mirrored under the practical branch');
+});
+
+test('Academic taxonomy: AI suggestions cannot bypass the canonical subject → teaching mode → presenter → resource path', () => {
+  const subject = {
+    id: 10,
+    name: 'التشريح (Anatomy)',
+    nodeType: 'subject',
+    chain: [
+      { id: 1, name: 'السنة الثانية', nodeType: 'year' },
+      { id: 2, name: 'الفصل الثاني', nodeType: 'term' },
+      { id: 3, name: 'CVS BLOCK', nodeType: 'block' },
+      { id: 10, name: 'التشريح (Anatomy)', nodeType: 'subject' },
+    ],
+  };
+  const tree = { byId: new Map([[10, subject]]), nodes: [subject] };
+  const segments = buildProposedHierarchySegments(
+    tree,
+    10,
+    {
+      teachingMode: 'theory',
+      instructorName: 'د. عارف عبد المغني',
+      section: 'فيديوهات',
+      sectionNodeType: 'video',
+    },
+    { proposedSegments: [{ name: 'فيديوهات', nodeType: 'video' }] },
+  );
+  assert.deepEqual(segments, [
+    { name: 'النظري', nodeType: 'theory' },
+    { name: 'د. عارف عبد المغني', nodeType: 'doctor' },
+    { name: 'فيديوهات', nodeType: 'video' },
+  ]);
+});
+
+test('Academic taxonomy: other explanation providers get a separate presenter folder', () => {
+  const subject = {
+    id: 20,
+    name: 'علم الأنسجة (Histology)',
+    nodeType: 'subject',
+    chain: [{ id: 20, name: 'علم الأنسجة (Histology)', nodeType: 'subject' }],
+  };
+  const tree = { byId: new Map([[20, subject]]), nodes: [subject] };
+  const segments = buildProposedHierarchySegments(tree, 20, {
+    teachingMode: 'practical',
+    contentProviderName: 'اللجنة العلمية دفعة 15',
+    section: 'تفريغات نصية',
+    sectionNodeType: 'transcripts',
+  });
+  assert.deepEqual(segments, [
+    { name: 'العملي', nodeType: 'practical' },
+    { name: 'مقدم الشروحات - اللجنة العلمية دفعة 15', nodeType: 'content_provider' },
+    { name: 'تفريغات نصية', nodeType: 'transcripts' },
+  ]);
+});
+
+test('Telegram animation media is recognized as a video resource', () => {
+  const descriptor = extractTelegramResourceDescriptor({
+    message_id: 901,
+    animation: {
+      file_id: 'animation_file_id',
+      file_unique_id: 'animation_unique_id',
+      file_name: 'lecture_animation.mp4',
+      mime_type: 'video/mp4',
+      file_size: 1024,
+    },
+    chat: { id: -100123, type: 'channel' },
+    caption: 'النظري دكتور المادة: د. عارف عبد المغني',
+  });
+  assert.equal(descriptor.detectedType, 'video');
+  assert.equal(descriptor.telegramStorageType, 'video');
+  assert.equal(descriptor.fileId, 'animation_file_id');
+});
+
 test('1. Strict Academic Structure Permissions: blocks AI and non-owners at the DB/service level while allowing the Platform Owner', async () => {
   const db = createSqliteD1();
   await ensureContentManagerSchema(db);
@@ -189,11 +286,17 @@ test('1. Strict Academic Structure Permissions: blocks AI and non-owners at the 
       { name: 'الفصل الأول', nodeType: 'term' },
       { name: 'بلوك القلب والأوعية الدموية (CVS)', nodeType: 'block' },
       { name: 'علم الأمراض (Pathology)', nodeType: 'subject' },
+      { name: 'النظري', nodeType: 'theory' },
+      { name: 'د. محمود الصالحي', nodeType: 'doctor' },
       { name: 'محاضرات', nodeType: 'document' },
     ],
   });
   assert.ok(created.leafFolderId > 0);
-  assert.equal(created.createdFolders.length, 5);
+  assert.equal(created.createdFolders.length, 10, 'A study level provisions both terms, and a subject provisions both teaching branches and teacher folders');
+  const teachingBranches = await all(db, 'SELECT name, node_type FROM folders WHERE parent_id = (SELECT id FROM folders WHERE node_type = ? LIMIT 1) ORDER BY name', ['subject']);
+  assert.deepEqual(teachingBranches.map((row) => row[1]).sort(), ['practical', 'theory']);
+  const academicTerms = await all(db, 'SELECT name, node_type FROM folders WHERE parent_id = (SELECT id FROM folders WHERE node_type = ? LIMIT 1) ORDER BY name', ['year']);
+  assert.deepEqual(academicTerms.map((row) => row[0]).sort(), ['الفصل الأول', 'الفصل الثاني']);
 });
 
 test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering & Compact Hidden-Detail Archive Sync', async () => {
@@ -209,16 +312,25 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
   // Seed authoritative academic hierarchy
   const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
   const t1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  await addFolder(db, y2, 'الفصل الثاني', 'term');
   const cvs = await addFolder(db, t1, 'بلوك القلب والأوعية الدموية (CVS)', 'block');
   const patho = await addFolder(db, cvs, 'علم الأمراض (Pathology)', 'subject');
-  const pathoLectures = await addFolder(db, patho, 'محاضرات', 'document');
-  const pathoMcq = await addFolder(db, patho, 'بنوك أسئلة واختبارات', 'mcq');
+  const pathoTheory = await addFolder(db, patho, 'النظري', 'theory');
+  const pathoPractical = await addFolder(db, patho, 'العملي', 'practical');
+  const pathoDoctor = await addFolder(db, pathoTheory, 'د. محمود الصالحي', 'doctor');
+  await addFolder(db, pathoPractical, 'د. محمود الصالحي', 'doctor');
+  const pathoLectures = await addFolder(db, pathoDoctor, 'محاضرات', 'document');
+  const pathoMcq = await addFolder(db, pathoDoctor, 'بنوك أسئلة واختبارات', 'mcq');
   const anat = await addFolder(db, cvs, 'التشريح (Anatomy)', 'subject');
-  const anatAudio = await addFolder(db, anat, 'تسجيلات صوتية', 'audio');
+  const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
+  const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
+  const anatDoctor = await addFolder(db, anatTheory, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, anatPractical, 'د. عارف عبد المغني', 'doctor');
+  const anatAudio = await addFolder(db, anatDoctor, 'تسجيلات صوتية', 'audio');
 
   const bot = createFakeBot({
     fileContentsById: {
-      file_ambiguous_scan: 'Second Year Semester 1 Cardiovascular Block Pathology Lecture 4 Myocardial Infarction',
+      file_ambiguous_scan: 'Second Year Semester 1 Cardiovascular Block Pathology theory Lecturer: د. محمود الصالحي Lecture 4 Myocardial Infarction',
     },
   });
 
@@ -234,7 +346,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
         mime_type: 'application/pdf',
         file_size: 102400,
       },
-      caption: 'Year 2 Semester 1 Cardiovascular Pathology Lecture 1',
+      caption: 'Year 2 Semester 1 Cardiovascular Pathology النظري دكتور المادة: د. محمود الصالحي Lecture 1',
     },
     {
       message_id: 102,
@@ -246,7 +358,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
         mime_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
         file_size: 204800,
       },
-      caption: 'السنة الثانية الفصل الأول بلوك القلب باثولوجي محاضرات',
+      caption: 'السنة الثانية الفصل الأول بلوك القلب باثولوجي النظري دكتور المادة: د. محمود الصالحي محاضرات',
     },
     {
       message_id: 103,
@@ -258,7 +370,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
         mime_type: 'audio/mpeg',
         file_size: 512000,
       },
-      caption: 'تسجيل تشريح القلب السنة الثانية الفصل الأول بلوك القلب',
+      caption: 'تسجيل تشريح القلب السنة الثانية الفصل الأول بلوك القلب النظري دكتور المادة: د. عارف عبد المغني',
     },
     {
       message_id: 104,
@@ -270,7 +382,7 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
         mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         file_size: 84000,
       },
-      caption: 'بنك أسئلة باثولوجي بلوك القلب السنة الثانية الفصل الأول',
+      caption: 'بنك أسئلة باثولوجي بلوك القلب السنة الثانية الفصل الأول النظري دكتور المادة: د. محمود الصالحي',
     },
     {
       message_id: 105,
@@ -341,7 +453,9 @@ test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering 
   assert.ok(decoded, 'Archive post must carry recoverable MEDBOT_META');
   assert.equal(decoded.c[0][0], 'السنة الثانية');
   assert.equal(decoded.c[3][0], 'علم الأمراض (Pathology)');
-  assert.equal(decoded.c[4][0], 'محاضرات');
+  assert.equal(decoded.c[4][0], 'النظري');
+  assert.equal(decoded.c[5][0], 'د. محمود الصالحي');
+  assert.equal(decoded.c[6][0], 'محاضرات');
 });
 
 test('3. Duplicate Prevention & Self-Archive Loop Protection', async () => {
@@ -355,8 +469,14 @@ test('3. Duplicate Prevention & Self-Archive Loop Protection', async () => {
   };
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
-  const anat = await addFolder(db, y1, 'التشريح (Anatomy)', 'subject');
-  const lectures = await addFolder(db, anat, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  await addFolder(db, y1, 'الفصل الثاني', 'term');
+  const anat = await addFolder(db, sem1, 'التشريح (Anatomy)', 'subject');
+  const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
+  const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
+  const anatDoctor = await addFolder(db, anatTheory, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, anatPractical, 'د. عارف عبد المغني', 'doctor');
+  const lectures = await addFolder(db, anatDoctor, 'محاضرات', 'document');
 
   const bot = createFakeBot();
 
@@ -370,7 +490,7 @@ test('3. Duplicate Prevention & Self-Archive Loop Protection', async () => {
       mime_type: 'application/pdf',
       file_size: 50000,
     },
-    caption: 'السنة الأولى التشريح محاضرات',
+    caption: 'السنة الأولى الفصل الأول التشريح النظري دكتور المادة: د. عارف عبد المغني محاضرات',
   };
 
   // First ingestion -> inserted & archived
@@ -439,7 +559,7 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
         file_name: 'Year_3_Pharmacology_Lecture_1_Autonomic.pdf',
         mime_type: 'application/pdf',
       },
-      caption: 'السنة الثالثة الفصل الأول علم الأدوية محاضرات 1',
+      caption: 'السنة الثالثة الفصل الأول علم الأدوية النظري دكتور المادة: د. أحمد الحكيمي محاضرات 1',
     },
     {
       message_id: 402,
@@ -450,7 +570,7 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
         file_name: 'Year_3_Pharmacology_Lecture_2_Cholinergic.pdf',
         mime_type: 'application/pdf',
       },
-      caption: 'السنة الثالثة الفصل الأول علم الأدوية محاضرات 2',
+      caption: 'السنة الثالثة الفصل الأول علم الأدوية النظري دكتور المادة: د. أحمد الحكيمي محاضرات 2',
     },
   ];
 
@@ -468,9 +588,11 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
   const ownerAlerts = bot.calls.filter(
     (c) => c.method === 'sendMessage' && Number(c.payload.chat_id) === 1001,
   );
-  assert.equal(ownerAlerts.length, 2);
-  assert.match(ownerAlerts[0].payload.text, /طلب موافقة المالك/);
-  assert.match(ownerAlerts[0].payload.text, /Year_3_Pharmacology_Lecture_1_Autonomic\.pdf/);
+  const approvalCards = ownerAlerts.filter((c) => /طلب موافقة المالك/.test(c.payload.text));
+  const fullCaptionMessages = ownerAlerts.filter((c) => /<pre>/.test(c.payload.text));
+  assert.equal(approvalCards.length, 2);
+  assert.ok(fullCaptionMessages.length >= 2, 'Every pending resource must deliver its complete original text, possibly in multiple Telegram-safe chunks');
+  assert.match(approvalCards[0].payload.text, /Year_3_Pharmacology_Lecture_1_Autonomic\.pdf/);
 
   // Verify non-owner cannot approve the proposal
   await assert.rejects(
@@ -521,8 +643,14 @@ test('5. Restored Full MEDBOT Platform + Integrated Owner AI Content Manager + I
 
   // Seed a target section so channel_post auto-ingestion can be tested end-to-end
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
-  const anat = await addFolder(db, y1, 'التشريح (Anatomy)', 'subject');
-  const anatLectures = await addFolder(db, anat, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  await addFolder(db, y1, 'الفصل الثاني', 'term');
+  const anat = await addFolder(db, sem1, 'التشريح (Anatomy)', 'subject');
+  const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
+  const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
+  const anatDoctor = await addFolder(db, anatTheory, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, anatPractical, 'د. عارف عبد المغني', 'doctor');
+  const anatLectures = await addFolder(db, anatDoctor, 'محاضرات', 'document');
 
   // Intercept outgoing Telegram API calls
   const sentMessages = [];
@@ -566,8 +694,12 @@ test('5. Restored Full MEDBOT Platform + Integrated Owner AI Content Manager + I
       },
     });
     assert.equal(studentRes.status, 200);
-    assert.equal(sentMessages.length, 1);
-    const studentCallbacks = sentMessages[0].payload.reply_markup.inline_keyboard
+    // Other test cases may issue Telegram calls concurrently; assert against this recipient.
+    const studentMenuMessage = sentMessages.find(
+      (message) => message.method === 'sendMessage' && Number(message.payload.chat_id) === 8888,
+    );
+    assert.ok(studentMenuMessage, 'Student must receive the main menu');
+    const studentCallbacks = studentMenuMessage.payload.reply_markup.inline_keyboard
       .flat()
       .map((b) => b.callback_data);
     assert.ok(studentCallbacks.includes('resources'), 'Student library must be restored');
@@ -605,7 +737,9 @@ test('5. Restored Full MEDBOT Platform + Integrated Owner AI Content Manager + I
       },
     });
     assert.equal(ownerStartRes.status, 200);
-    const ownerStartCbs = sentMessages[0].payload.reply_markup.inline_keyboard
+    const ownerStartMessage = sentMessages.find((message) => message.method === 'sendMessage' && Number(message.payload.chat_id) === 1001);
+    assert.ok(ownerStartMessage?.payload.reply_markup?.inline_keyboard, `Owner start message missing inline keyboard: ${JSON.stringify(sentMessages)}`);
+    const ownerStartCbs = ownerStartMessage.payload.reply_markup.inline_keyboard
       .flat()
       .map((b) => b.callback_data);
     assert.ok(ownerStartCbs.includes('resources'), 'Owner keeps full student/platform main menu');
@@ -714,8 +848,14 @@ test('6. Retry Engine recovers failed processing jobs', async () => {
   const bot = createFakeBot();
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
-  const physio = await addFolder(db, y1, 'علم وظائف الأعضاء (Physiology)', 'subject');
-  const lectures = await addFolder(db, physio, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  await addFolder(db, y1, 'الفصل الثاني', 'term');
+  const physio = await addFolder(db, sem1, 'علم وظائف الأعضاء (Physiology)', 'subject');
+  const physioTheory = await addFolder(db, physio, 'النظري', 'theory');
+  const physioPractical = await addFolder(db, physio, 'العملي', 'practical');
+  const physioDoctor = await addFolder(db, physioTheory, 'د. أحمد الحكيمي', 'doctor');
+  await addFolder(db, physioPractical, 'د. أحمد الحكيمي', 'doctor');
+  const lectures = await addFolder(db, physioDoctor, 'محاضرات', 'document');
 
   // Insert a simulated failed job
   await run(
@@ -723,7 +863,7 @@ test('6. Retry Engine recovers failed processing jobs', async () => {
     `INSERT INTO ingestion_jobs (
       college_id, batch_id, sequence_no, source_chat_id, file_id, file_unique_id,
       content_hash, original_filename, detected_type, caption, status, attempts, error_message
-    ) VALUES ('default', 'b_fail_1', 1, '-100111', 'file_physio_retry', 'uid_physio_retry', 'hash_retry_1', 'Year_1_Physiology_Lecture_1.pdf', 'pdf', 'السنة الأولى فسيولوجي محاضرات', 'failed', 1, 'temporary_ai_timeout')`,
+    ) VALUES ('default', 'b_fail_1', 1, '-100111', 'file_physio_retry', 'uid_physio_retry', 'hash_retry_1', 'Year_1_Physiology_Lecture_1.pdf', 'pdf', 'السنة الأولى الفصل الأول فسيولوجي النظري دكتور المادة: د. أحمد الحكيمي محاضرات', 'failed', 1, 'temporary_ai_timeout')`,
   );
 
   const retryRes = await retryFailedIngestionJobs(db, bot, env, { ownerId: 1001 });
@@ -826,10 +966,16 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
   const bot = createFakeBot();
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
-  const pharm = await addFolder(db, y1, 'علم الأدوية (Pharmacology)', 'subject');
-  const lec = await addFolder(db, pharm, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  await addFolder(db, y1, 'الفصل الثاني', 'term');
+  const pharm = await addFolder(db, sem1, 'علم الأدوية (Pharmacology)', 'subject');
+  const pharmTheory = await addFolder(db, pharm, 'النظري', 'theory');
+  const pharmPractical = await addFolder(db, pharm, 'العملي', 'practical');
+  const pharmDoctor = await addFolder(db, pharmTheory, 'د. أحمد الحكيمي', 'doctor');
+  await addFolder(db, pharmPractical, 'د. أحمد الحكيمي', 'doctor');
+  const lec = await addFolder(db, pharmDoctor, 'محاضرات', 'document');
 
-  // Batch burst: item 1 carries context ("السنة الأولى فارما محاضرات"), items 2 & 3 rely on shared batch context
+  // Batch burst: item 1 carries context ("السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات"), items 2 & 3 rely on shared batch context
   const batchRes = await ingestTelegramBatch({
     db,
     bot,
@@ -845,7 +991,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
           file_name: 'Pharmacology_Lecture_1.pdf',
           mime_type: 'application/pdf',
         },
-        caption: 'السنة الأولى فارما محاضرات',
+        caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات',
       },
       {
         message_id: 2,
@@ -856,7 +1002,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
           file_name: 'Pharmacology_Lecture_2.pdf',
           mime_type: 'application/pdf',
         },
-        caption: 'السنة الأولى فارما محاضرات',
+        caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات',
       },
       {
         message_id: 3,
@@ -867,7 +1013,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
           file_name: 'Pharmacology_Lecture_3.pdf',
           mime_type: 'application/pdf',
         },
-        caption: 'السنة الأولى فارما محاضرات',
+        caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات',
       },
     ],
   });
@@ -898,7 +1044,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
         file_name: 'Pharmacology_Lecture_1.pdf',
         mime_type: 'application/pdf',
       },
-      caption: 'السنة الأولى فارما محاضرات',
+      caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات',
     },
   });
   assert.equal(titleDup.status, 'duplicate');
@@ -918,7 +1064,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
         file_name: 'Pharmacology_Lecture_1_v2_محدث.pdf',
         mime_type: 'application/pdf',
       },
-      caption: 'السنة الأولى فارما محاضرات محدث',
+      caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات محدث',
     },
   });
   assert.equal(revUpload.status, 'inserted');
@@ -1117,8 +1263,14 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
   await ensureContentManagerSchema(db);
 
   const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
-  const anat = await addFolder(db, y2, 'علم التشريح (Anatomy)', 'subject');
-  const lec = await addFolder(db, anat, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  await addFolder(db, y2, 'الفصل الثاني', 'term');
+  const anat = await addFolder(db, sem1, 'علم التشريح (Anatomy)', 'subject');
+  const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
+  const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
+  const anatDoctor = await addFolder(db, anatTheory, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, anatPractical, 'د. عارف عبد المغني', 'doctor');
+  const lec = await addFolder(db, anatDoctor, 'محاضرات', 'document');
 
   const sentMessages = [];
   const originalFetch = globalThis.fetch;
@@ -1168,7 +1320,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
         message_id: 10,
         from: { id: 1001, first_name: 'Owner' },
         chat: { id: 1001, type: 'private' },
-        forward_from_chat: { id: -100999888777, type: 'channel', title: 'السنة الثانية - علم التشريح محاضرات' },
+        forward_from_chat: { id: -100999888777, type: 'channel', title: 'السنة الثانية الفصل الأول - علم التشريح النظري دكتور المادة: د. عارف عبد المغني محاضرات' },
         forward_date: 1700000000,
         document: {
           file_id: 'file_ext_ch_1',
@@ -1176,6 +1328,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
           file_name: 'Thorax_Lecture_1.pdf',
           mime_type: 'application/pdf',
         },
+        caption: 'النظري دكتور المادة: د. عارف عبد المغني',
       },
     });
     assert.equal(r1.status, 200);
@@ -1190,7 +1343,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
         chat: { id: -100123456, type: 'channel', title: 'MEDBOT Input Channel' },
         forward_origin: {
           type: 'channel',
-          chat: { id: -100777666555, type: 'channel', title: 'السنة الثانية علم التشريح محاضرات' },
+          chat: { id: -100777666555, type: 'channel', title: 'السنة الثانية الفصل الأول علم التشريح النظري دكتور المادة: د. عارف عبد المغني محاضرات' },
           message_id: 77,
           date: 1700000050,
         },
@@ -1200,6 +1353,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
           file_name: 'Abdomen_Lecture_2.pdf',
           mime_type: 'application/pdf',
         },
+        caption: 'النظري دكتور المادة: د. عارف عبد المغني',
       },
     });
     assert.equal(r2.status, 200);

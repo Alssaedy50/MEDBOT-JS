@@ -80,7 +80,27 @@ export async function buildFullBotBundle() {
   await fsp.writeFile(path.join(temp,'BUNDLE-MANIFEST.json'),JSON.stringify(manifest,null,2));
   // Source/config/data. Runtime-only directories and plaintext .env are excluded.
   const excludeArgs=EXCLUDES.flatMap((x)=>['--exclude',x]);
-  await run('tar',['-cf',tarPath,...excludeArgs,'-C',root,'.']);
+  const excludedDirectoryNames = new Set(['.git', 'node_modules', '.wrangler', 'coverage', 'backups', '.agent_tmp']);
+  const sourceEntries = [];
+  const collectSourceEntries = async (absoluteDir, relativeDir = '') => {
+    const entries = await fsp.readdir(absoluteDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const relativePath = relativeDir ? path.posix.join(relativeDir, entry.name) : entry.name;
+      if (excludedDirectoryNames.has(entry.name) || /^\.env(?:\.|$)/i.test(entry.name) || /\.sqlite3(?:-wal|-shm)?$/i.test(entry.name)) continue;
+      const absolutePath = path.join(absoluteDir, entry.name);
+      if (entry.isDirectory()) {
+        await collectSourceEntries(absolutePath, relativePath);
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        sourceEntries.push(relativePath);
+      }
+    }
+  };
+  await collectSourceEntries(root);
+  const sourceListPath = path.join(temp, 'SOURCE-FILES.list');
+  await fsp.writeFile(sourceListPath, sourceEntries.join('\n') + (sourceEntries.length ? '\n' : ''));
+  // Pass a stable file list instead of archiving ".". Parallel test/build jobs
+  // may create temporary files and change the root directory mtime while tar runs.
+  await run('tar',['-cf',tarPath,...excludeArgs,'-C',root,'-T',sourceListPath]);
   if (fs.existsSync(snapshotDb)) {
     await run('tar',['-rf',tarPath,'-C',temp,dbName]);
   }

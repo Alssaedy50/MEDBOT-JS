@@ -262,31 +262,115 @@ export async function ownerCreateAcademicHierarchyChain(
   });
 
   let currentParentId = Number(parentFolderId) || 0;
+  let currentYearId = null;
+  let currentSubjectId = null;
+  let currentTeachingModeId = null;
+  let ancestorNodes = [];
   const createdFolders = [];
 
-  for (const seg of segments) {
-    const rawName = typeof seg === 'string' ? seg : seg?.name;
-    const nodeType = (typeof seg === 'object' && seg?.nodeType) ? seg.nodeType : 'general';
-    const cleanName = String(rawName ?? '').trim();
-    if (!cleanName) continue;
+  // Recover subject/mode context when the proposal starts below an existing subject.
+  if (currentParentId > 0) {
+    ancestorNodes = await all(
+      db,
+      `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
+         SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
+         UNION ALL
+         SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
+         FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
+       )
+       SELECT id, node_type, name FROM folder_chain ORDER BY depth ASC`,
+      [currentParentId],
+    ).catch(() => []);
+    currentYearId = Number(ancestorNodes.find((row) => String(row?.[1] || '').toLowerCase() === 'year')?.[0] || 0) || null;
+    currentSubjectId = Number(ancestorNodes.find((row) => String(row?.[1] || '').toLowerCase() === 'subject')?.[0] || 0) || null;
+    currentTeachingModeId = Number(ancestorNodes.find((row) => ['theory', 'practical'].includes(String(row?.[1] || '').toLowerCase()))?.[0] || 0) || null;
+  }
 
-    // Check if child with same normalized name already exists under currentParentId
+  const ensureChild = async (parentId, name, nodeType) => {
     const siblings = await all(
       db,
       'SELECT id, name, node_type FROM folders WHERE COALESCE(parent_id, 0) = ?',
-      [currentParentId],
+      [Number(parentId) || 0],
     );
-    const existing = siblings.find(
-      (row) => normalizeAcademicToken(row[1]) === normalizeAcademicToken(cleanName),
-    );
-    if (existing) {
-      currentParentId = Number(existing[0]);
+    const existing = siblings.find((row) => normalizeAcademicToken(row[1]) === normalizeAcademicToken(name));
+    if (existing) return Number(existing[0]);
+    const id = Number(await addFolder(db, Number(parentId) || 0, name, nodeType, 0));
+    createdFolders.push({ id, name, nodeType, parentId: Number(parentId) || 0 });
+    return id;
+  };
+
+  if (currentYearId) {
+    await ensureChild(currentYearId, 'الفصل الأول', 'term');
+    await ensureChild(currentYearId, 'الفصل الثاني', 'term');
+  }
+
+  if (currentSubjectId) {
+    const theoryId = await ensureChild(currentSubjectId, 'النظري', 'theory');
+    const practicalId = await ensureChild(currentSubjectId, 'العملي', 'practical');
+    const presenterAncestors = ancestorNodes
+      .filter((row) => ['doctor', 'content_provider'].includes(String(row?.[1] || '').toLowerCase()))
+      .reverse();
+    for (const presenter of presenterAncestors) {
+      const presenterName = String(presenter?.[2] || '').trim();
+      const presenterType = String(presenter?.[1] || '').toLowerCase();
+      if (!presenterName) continue;
+      await ensureChild(theoryId, presenterName, presenterType);
+      await ensureChild(practicalId, presenterName, presenterType);
+    }
+  }
+
+  for (const seg of segments) {
+    const rawName = typeof seg === 'string' ? seg : seg?.name;
+    const nodeType = (typeof seg === 'object' && seg?.nodeType) ? String(seg.nodeType).toLowerCase() : 'general';
+    const cleanName = String(rawName ?? '').trim();
+    if (!cleanName) continue;
+
+    if (nodeType === 'theory' || nodeType === 'practical') {
+      // Every subject must expose both teaching branches, even if the first
+      // uploaded resource belongs to only one of them.
+      const theoryId = await ensureChild(currentParentId, 'النظري', 'theory');
+      const practicalId = await ensureChild(currentParentId, 'العملي', 'practical');
+      currentTeachingModeId = nodeType === 'theory' ? theoryId : practicalId;
+      currentParentId = currentTeachingModeId;
       continue;
     }
 
-    const newId = await addFolder(db, currentParentId, cleanName, nodeType, 0);
-    currentParentId = Number(newId);
-    createdFolders.push({ id: currentParentId, name: cleanName, nodeType, parentId: currentParentId });
+    if (['doctor', 'content_provider'].includes(nodeType)) {
+      const presenterParentId = currentTeachingModeId || currentParentId;
+      const presenterId = await ensureChild(presenterParentId, cleanName, nodeType);
+      currentParentId = presenterId;
+      if (currentSubjectId && currentTeachingModeId) {
+        const modeRows = await all(
+          db,
+          'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)',
+          [currentSubjectId, 'theory', 'practical'],
+        ).catch(() => []);
+        for (const modeRow of modeRows) {
+          const siblingModeId = Number(modeRow[0]);
+          if (siblingModeId === currentTeachingModeId) continue;
+          await ensureChild(siblingModeId, cleanName, nodeType);
+        }
+      }
+      continue;
+    }
+
+    const childId = await ensureChild(currentParentId, cleanName, nodeType);
+    currentParentId = childId;
+    if (nodeType === 'year') {
+      currentYearId = childId;
+      await ensureChild(currentYearId, 'الفصل الأول', 'term');
+      await ensureChild(currentYearId, 'الفصل الثاني', 'term');
+    }
+    if (nodeType === 'subject') {
+      currentSubjectId = childId;
+      currentTeachingModeId = null;
+      // Create both required teaching branches whenever a new/existing subject
+      // enters an owner-approved hierarchy, even before its first resource is filed.
+      await ensureChild(currentSubjectId, 'النظري', 'theory');
+      await ensureChild(currentSubjectId, 'العملي', 'practical');
+    }
+
+
   }
 
   if (createdFolders.length > 0) {
@@ -302,7 +386,6 @@ export async function ownerCreateAcademicHierarchyChain(
 
   return { leafFolderId: currentParentId, createdFolders };
 }
-
 export async function ownerRenameAcademicFolder(
   db,
   env,
