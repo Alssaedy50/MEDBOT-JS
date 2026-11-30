@@ -429,7 +429,7 @@ async function saveProposalEdit(db, jobId, field, value) {
       segments.push({ name: meta.teachingMode === 'practical' ? 'العملي' : 'النظري', nodeType: meta.teachingMode });
     }
     if (meta.instructorName && !segments.some((segment) => String(segment.nodeType || '').toLowerCase() === 'doctor')) {
-      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
+      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','slides','transcripts','links'].includes(String(segment.nodeType || '').toLowerCase()));
       segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name: normalizeInstructorName(meta.instructorName) || meta.instructorName, nodeType: 'doctor' });
     }
     if (meta.contentProviderName && !segments.some((segment) => String(segment.nodeType || '').toLowerCase() === 'content_provider')) {
@@ -628,15 +628,24 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
   if (data.startsWith('cm_app_set_type:')) {
     const [, jobIdRaw, type] = data.split(':');
     const jobId = Number(jobIdRaw);
-    const typeNames = { video: 'فيديوهات', audio: 'تسجيلات صوتية', pdf: 'محاضرات', word: 'محاضرات', powerpoint: 'محاضرات', spreadsheet: 'ملفات وجداول', photo: 'صور وفلاشات', doc: 'ملفات' };
+    const typeNames = {
+      video: { name: 'فيديوهات', nodeType: 'video' },
+      audio: { name: 'تسجيلات صوتية', nodeType: 'audio' },
+      pdf: { name: 'محاضرات', nodeType: 'document' },
+      word: { name: 'محاضرات', nodeType: 'document' },
+      powerpoint: { name: 'سلايدات وعروض تقديمية', nodeType: 'slides' },
+      spreadsheet: { name: 'ملفات وجداول', nodeType: 'spreadsheet' },
+      photo: { name: 'صور وفلاشات', nodeType: 'photo' },
+      doc: { name: 'ملفات', nodeType: 'general' },
+    };
     const row = await loadProposalEditDraft(db, jobId);
     if (!row) {
       await ctx.answer();
       return ctx.editMessageText('⚠️ الطلب غير موجود.');
     }
     const meta = (() => { try { return JSON.parse(row[3] || '{}'); } catch { return {}; } })();
-    meta.section = typeNames[type] || 'ملفات';
-    meta.sectionNodeType = type;
+    meta.section = typeNames[type]?.name || 'ملفات';
+    meta.sectionNodeType = typeNames[type]?.nodeType || 'general';
     const segments = parseProposalSegments(row[6]);
     const section = segments.find((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
     if (section) { section.name = meta.section; section.nodeType = type; }
