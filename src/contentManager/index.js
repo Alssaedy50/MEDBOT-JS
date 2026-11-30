@@ -306,7 +306,7 @@ async function buildProposalEditMenu(db, jobId) {
     }]);
   }
   keyboard.push([{ text: '📂 اختيار وجهة موجودة', callback_data: `cm_app_pick:${jobId}:0` }]);
-  if (segments.length && meta.subject && meta.teachingMode && (meta.instructorName || meta.contentProviderName)) {
+  if (segments.length && meta.level && meta.term && meta.subject && meta.teachingMode && (meta.instructorName || meta.contentProviderName) && meta.section) {
     keyboard.push([{ text: '✅ اعتماد إنشاء المسار وإدراج الملف', callback_data: `cm_app_create:${jobId}` }]);
   }
   keyboard.push([{ text: '⬅️ تفاصيل الطلب', callback_data: `cm_app_view:${jobId}` }]);
