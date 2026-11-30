@@ -540,7 +540,7 @@ test('4. Owner Approval Workflow: pauses when destination is missing, notifies O
   const approvalCards = ownerAlerts.filter((c) => /طلب موافقة المالك/.test(c.payload.text));
   const fullCaptionMessages = ownerAlerts.filter((c) => /<pre>/.test(c.payload.text));
   assert.equal(approvalCards.length, 2);
-  assert.equal(fullCaptionMessages.length, 2);
+  assert.ok(fullCaptionMessages.length >= 2, 'Every pending resource must deliver its complete original text, possibly in multiple Telegram-safe chunks');
   assert.match(approvalCards[0].payload.text, /Year_3_Pharmacology_Lecture_1_Autonomic\.pdf/);
 
   // Verify non-owner cannot approve the proposal
