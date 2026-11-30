@@ -129,7 +129,7 @@ test('Academic taxonomy: AI suggestions cannot bypass the canonical subject → 
       { id: 10, name: 'التشريح (Anatomy)', nodeType: 'subject' },
     ],
   };
-  const tree = { byId: new Map([[10, subject]]) };
+  const tree = { byId: new Map([[10, subject]]), nodes: [subject] };
   const segments = buildProposedHierarchySegments(
     tree,
     10,
@@ -687,7 +687,9 @@ test('5. Restored Full MEDBOT Platform + Integrated Owner AI Content Manager + I
       },
     });
     assert.equal(ownerStartRes.status, 200);
-    const ownerStartCbs = sentMessages[0].payload.reply_markup.inline_keyboard
+    const ownerStartMessage = sentMessages.find((message) => message.method === 'sendMessage' && Number(message.payload.chat_id) === 1001);
+    assert.ok(ownerStartMessage?.payload.reply_markup?.inline_keyboard, `Owner start message missing inline keyboard: ${JSON.stringify(sentMessages)}`);
+    const ownerStartCbs = ownerStartMessage.payload.reply_markup.inline_keyboard
       .flat()
       .map((b) => b.callback_data);
     assert.ok(ownerStartCbs.includes('resources'), 'Owner keeps full student/platform main menu');
