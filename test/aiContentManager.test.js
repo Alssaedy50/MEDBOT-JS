@@ -434,7 +434,7 @@ test('3. Duplicate Prevention & Self-Archive Loop Protection', async () => {
       mime_type: 'application/pdf',
       file_size: 50000,
     },
-    caption: 'السنة الأولى التشريح محاضرات',
+    caption: 'السنة الأولى الفصل الأول التشريح النظري دكتور المادة: د. عارف عبد المغني محاضرات',
   };
 
   // First ingestion -> inserted & archived
@@ -587,8 +587,13 @@ test('5. Restored Full MEDBOT Platform + Integrated Owner AI Content Manager + I
 
   // Seed a target section so channel_post auto-ingestion can be tested end-to-end
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
-  const anat = await addFolder(db, y1, 'التشريح (Anatomy)', 'subject');
-  const anatLectures = await addFolder(db, anat, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const anat = await addFolder(db, sem1, 'التشريح (Anatomy)', 'subject');
+  const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
+  const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
+  const anatDoctor = await addFolder(db, anatTheory, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, anatPractical, 'د. عارف عبد المغني', 'doctor');
+  const anatLectures = await addFolder(db, anatDoctor, 'محاضرات', 'document');
 
   // Intercept outgoing Telegram API calls
   const sentMessages = [];
@@ -896,8 +901,13 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
   const bot = createFakeBot();
 
   const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
-  const pharm = await addFolder(db, y1, 'علم الأدوية (Pharmacology)', 'subject');
-  const lec = await addFolder(db, pharm, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const pharm = await addFolder(db, sem1, 'علم الأدوية (Pharmacology)', 'subject');
+  const pharmTheory = await addFolder(db, pharm, 'النظري', 'theory');
+  const pharmPractical = await addFolder(db, pharm, 'العملي', 'practical');
+  const pharmDoctor = await addFolder(db, pharmTheory, 'د. أحمد الحكيمي', 'doctor');
+  await addFolder(db, pharmPractical, 'د. أحمد الحكيمي', 'doctor');
+  const lec = await addFolder(db, pharmDoctor, 'محاضرات', 'document');
 
   // Batch burst: item 1 carries context ("السنة الأولى فارما محاضرات"), items 2 & 3 rely on shared batch context
   const batchRes = await ingestTelegramBatch({
@@ -915,7 +925,7 @@ test('9. Concurrent batch classification + strictly sequential insertion & same-
           file_name: 'Pharmacology_Lecture_1.pdf',
           mime_type: 'application/pdf',
         },
-        caption: 'السنة الأولى فارما محاضرات',
+        caption: 'السنة الأولى الفصل الأول فارما النظري دكتور المادة: د. أحمد الحكيمي محاضرات',
       },
       {
         message_id: 2,
@@ -1187,8 +1197,13 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
   await ensureContentManagerSchema(db);
 
   const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
-  const anat = await addFolder(db, y2, 'علم التشريح (Anatomy)', 'subject');
-  const lec = await addFolder(db, anat, 'محاضرات', 'document');
+  const sem1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  const anat = await addFolder(db, sem1, 'علم التشريح (Anatomy)', 'subject');
+  const anatTheory = await addFolder(db, anat, 'النظري', 'theory');
+  const anatPractical = await addFolder(db, anat, 'العملي', 'practical');
+  const anatDoctor = await addFolder(db, anatTheory, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, anatPractical, 'د. عارف عبد المغني', 'doctor');
+  const lec = await addFolder(db, anatDoctor, 'محاضرات', 'document');
 
   const sentMessages = [];
   const originalFetch = globalThis.fetch;
@@ -1238,7 +1253,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
         message_id: 10,
         from: { id: 1001, first_name: 'Owner' },
         chat: { id: 1001, type: 'private' },
-        forward_from_chat: { id: -100999888777, type: 'channel', title: 'السنة الثانية - علم التشريح محاضرات' },
+        forward_from_chat: { id: -100999888777, type: 'channel', title: 'السنة الثانية الفصل الأول - علم التشريح النظري دكتور المادة: د. عارف عبد المغني محاضرات' },
         forward_date: 1700000000,
         document: {
           file_id: 'file_ext_ch_1',
@@ -1246,6 +1261,7 @@ test('13. External channel forwarding works even when bot is NOT an admin in the
           file_name: 'Thorax_Lecture_1.pdf',
           mime_type: 'application/pdf',
         },
+        caption: 'النظري دكتور المادة: د. عارف عبد المغني',
       },
     });
     assert.equal(r1.status, 200);
