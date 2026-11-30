@@ -1530,6 +1530,8 @@ export async function executeOwnerApprovalDecision(
 
   const hasCompleteAcademicMetadata = (meta) =>
     Boolean(
+      meta?.level &&
+      meta?.term &&
       meta?.subject &&
       ['theory', 'practical'].includes(String(meta?.teachingMode || '').toLowerCase()) &&
       (meta?.instructorName || meta?.contentProviderName) &&
@@ -1549,7 +1551,9 @@ export async function executeOwnerApprovalDecision(
       [Number(folderId)],
     ).catch(() => []);
     const types = new Set(rows.map((row) => String(row?.[0] || '').toLowerCase()));
-    return types.has('subject') &&
+    return types.has('year') &&
+      types.has('term') &&
+      types.has('subject') &&
       (types.has('theory') || types.has('practical')) &&
       (types.has('doctor') || types.has('instructor') || types.has('teacher') || types.has('content_provider')) &&
       ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].some((type) => types.has(type));
