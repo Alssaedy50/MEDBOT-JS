@@ -26,8 +26,20 @@ import {
   computeResourceContentHash,
   detectResourceSequenceAndRevision,
   extractTelegramResourceDescriptor,
+  loadAuthoritativeFolderTree,
   toStorageFileType,
 } from './classifier.js';
+import {
+  buildMissingSegmentsFromParent,
+  inferFolderSemanticRole,
+  isMediaCompatibleWithFolder,
+  resolveAcademicHierarchyFromTree,
+} from './taxonomy.js';
+
+function scopedBatchContextKey(collegeId, chatId) {
+  const cid = String(collegeId || 'default');
+  return cid === 'default' ? String(chatId) : `${cid}::${String(chatId)}`;
+}
 
 const BATCH_WINDOW_MS = 10 * 60 * 1000; // 10 minutes batch window
 
@@ -93,11 +105,15 @@ export async function isOwnArchiveMessage(db, message, env = {}) {
   const chatId = String(message.chat?.id ?? '');
   const chatUsername = message.chat?.username ? `@${message.chat.username}`.toLowerCase() : '';
   const fwdChatId = String(
-    message.forward_from_chat?.id || message.forward_origin?.chat?.id || '',
+    message.forward_from_chat?.id ||
+      message.forward_origin?.chat?.id ||
+      message.forward_origin?.sender_chat?.id ||
+      '',
   );
   const fwdUsername = (
     message.forward_from_chat?.username ||
     message.forward_origin?.chat?.username ||
+    message.forward_origin?.sender_chat?.username ||
     ''
   ).toLowerCase();
 
@@ -252,12 +268,13 @@ export async function resolveOrUpdateBatchContext(
   { chatId, collegeId = 'default', mediaGroupId = null, caption = '', isContextOnlyText = false, hintFolderId = null },
 ) {
   await ensureContentManagerSchema(db);
-  const key = String(chatId);
+  const cid = String(collegeId || 'default');
+  const key = scopedBatchContextKey(cid, chatId);
   const now = Date.now();
   const existing = await get(
     db,
-    'SELECT batch_id, context_text, hint_folder_id, sequence_counter, updated_at FROM ingestion_batch_contexts WHERE chat_id = ?',
-    [key],
+    'SELECT batch_id, context_text, hint_folder_id, sequence_counter, updated_at FROM ingestion_batch_contexts WHERE chat_id = ? AND college_id = ?',
+    [key, cid],
   ).catch(() => null);
 
   let batchId;
@@ -267,27 +284,39 @@ export async function resolveOrUpdateBatchContext(
 
   const isRecent = existing && now - Number(existing[4] || 0) <= BATCH_WINDOW_MS;
   if (mediaGroupId) {
-    batchId = `mg_${key}_${mediaGroupId}`;
-    if (isRecent) {
+    const mgBatchId = `mg_${key}_${mediaGroupId}`;
+    const sameMediaGroup = isRecent && String(existing?.[0] || '') === mgBatchId;
+    batchId = mgBatchId;
+    if (sameMediaGroup) {
       contextText = String(existing[1] || '');
       resolvedHintFolderId = resolvedHintFolderId ?? existing[2] ?? null;
       sequenceNo = Number(existing[3] || 0) + 1;
+    } else if (isRecent && String(existing?.[0] || '').startsWith(`ctx_${key}_`)) {
+      // Preserve explicit `#دفعة` / `#سياق` header into subsequent album
+      contextText = String(existing[1] || '');
+      resolvedHintFolderId = resolvedHintFolderId ?? existing[2] ?? null;
     }
-  } else if (isRecent && !isContextOnlyText) {
+  } else if (isContextOnlyText) {
+    batchId = `ctx_${key}_${now}`;
+    sequenceNo = 0;
+  } else if (isRecent) {
     batchId = String(existing[0]);
-    contextText = String(existing[1] || '');
-    resolvedHintFolderId = resolvedHintFolderId ?? existing[2] ?? null;
+    // Only inherit chat-wide context if it originated from an explicit `#دفعة`/`#سياق` header
+    if (String(existing?.[0] || '').startsWith(`ctx_${key}_`)) {
+      contextText = String(existing[1] || '');
+      resolvedHintFolderId = resolvedHintFolderId ?? existing[2] ?? null;
+    }
     sequenceNo = Number(existing[3] || 0) + 1;
   } else {
     batchId = `batch_${key}_${now}`;
-    sequenceNo = isContextOnlyText ? 0 : 1;
+    sequenceNo = 1;
   }
 
-  // If this item has an academic context caption (or is a batch context header), update contextText
+  // Only explicit `#دفعة`/`#سياق` headers or same-album `mediaGroupId` captions populate shared contextText
   const cleanCaption = String(caption || '').trim();
   if (isContextOnlyText && cleanCaption) {
     contextText = cleanCaption.slice(0, 3500);
-  } else if (cleanCaption && cleanCaption.length >= 6 && (!contextText || mediaGroupId)) {
+  } else if (mediaGroupId && cleanCaption && cleanCaption.length >= 6 && !contextText) {
     contextText = cleanCaption.slice(0, 3500);
   }
 
@@ -350,8 +379,15 @@ export async function findDuplicateResource(
   if (fileId) {
     const contentByFid = await get(
       db,
-      'SELECT id, title, folder_id FROM content WHERE file_id = ? LIMIT 1',
-      [String(fileId)],
+      `SELECT c.id, c.title, c.folder_id
+       FROM content c
+       WHERE c.file_id = ?
+         AND (
+           EXISTS (SELECT 1 FROM ingestion_jobs j WHERE j.content_id = c.id AND j.college_id = ?)
+           OR NOT EXISTS (SELECT 1 FROM ingestion_jobs j2 WHERE j2.content_id = c.id)
+         )
+       LIMIT 1`,
+      [String(fileId), collegeId],
     ).catch(() => null);
     if (contentByFid) {
       return {
@@ -429,11 +465,11 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     meta.subjectConflict ? `⚠️ <b>تعارض المادة:</b> <b>${esc(meta.subjectConflict.explicitSubject)}</b> مقابل <b>${esc(meta.subjectConflict.pathSubject)}</b>` : '',
   ].filter(Boolean);
 
-  // Count how many pending jobs exist in this batch
+  const collegeId = String(env?.COLLEGE_ID || 'default');
   const batchCountRow = await get(
     db,
-    "SELECT COUNT(*) FROM ingestion_jobs WHERE batch_id = ? AND status = 'pending_approval'",
-    [job.batchId],
+    "SELECT COUNT(*) FROM ingestion_jobs WHERE college_id = ? AND batch_id = ? AND status = 'pending_approval'",
+    [collegeId, job.batchId],
   ).catch(() => [1]);
   const batchPendingCount = Number(batchCountRow?.[0] ?? 1);
 
@@ -680,7 +716,11 @@ export async function ingestTelegramAcademicMessage({
   // 2. Source Authorization Check
   const chat = message.chat || {};
   const from = message.from || null;
-  const forwardChat = message.forward_from_chat || message.forward_origin?.chat || null;
+  const forwardChat =
+    message.forward_from_chat ||
+    message.forward_origin?.chat ||
+    message.forward_origin?.sender_chat ||
+    null;
   const authorized = await isAuthorizedInputSource(db, { chat, from, forwardChat }, env);
   if (!authorized) {
     await recordContentManagerAudit(db, {
@@ -957,8 +997,8 @@ export async function ingestTelegramAcademicMessage({
       // Update batch hint_folder_id so subsequent generic files in the same burst inherit this section
       await run(
         db,
-        'UPDATE ingestion_batch_contexts SET hint_folder_id = ? WHERE chat_id = ?',
-        [Number(classification.matchedFolderId), String(chat.id)],
+        'UPDATE ingestion_batch_contexts SET hint_folder_id = ? WHERE chat_id = ? AND college_id = ?',
+        [Number(classification.matchedFolderId), scopedBatchContextKey(collegeId, chat.id), collegeId],
       ).catch(() => {});
 
       const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
@@ -1158,10 +1198,16 @@ export async function ingestTelegramBatch({
 
     const chat = message.chat || {};
     const from = message.from || null;
-    const authKey = `${chat?.id ?? ''}:${from?.id ?? ''}:${chat?.type ?? ''}`;
+    const forwardChat =
+      message.forward_from_chat ||
+      message.forward_origin?.chat ||
+      message.forward_origin?.sender_chat ||
+      null;
+    const fwdKey = forwardChat ? String(forwardChat.id ?? forwardChat.username ?? '') : '';
+    const authKey = `${chat?.id ?? ''}:${from?.id ?? ''}:${chat?.type ?? ''}:${fwdKey}`;
     let authorized = authCache.get(authKey);
     if (authorized === undefined) {
-      authorized = await isAuthorizedInputSource(db, { chat, from }, env);
+      authorized = await isAuthorizedInputSource(db, { chat, from, forwardChat }, env);
       authCache.set(authKey, authorized);
     }
     if (!authorized) {
@@ -1183,6 +1229,7 @@ export async function ingestTelegramBatch({
         (Array.isArray(message.photo) && message.photo.length) ||
         message.video ||
         message.video_note ||
+        message.animation ||
         message.audio ||
         message.voice,
     );
@@ -1205,6 +1252,10 @@ export async function ingestTelegramBatch({
     }
 
     const descriptor = extractTelegramResourceDescriptor(message);
+    if (descriptor) {
+      descriptor.forwardChatTitle = String(forwardChat?.title || forwardChat?.username || descriptor.forwardChatTitle || '').trim();
+      descriptor.text = String(message.text || descriptor.text || '').trim();
+    }
     if (!descriptor) {
       results[i] = { ok: false, status: 'ignored', reason: 'no_extractable_resource' };
       continue;
@@ -1383,8 +1434,8 @@ export async function ingestTelegramBatch({
 
         await run(
           db,
-          'UPDATE ingestion_batch_contexts SET hint_folder_id = ? WHERE chat_id = ?',
-          [Number(classification.matchedFolderId), String(chat.id)],
+          'UPDATE ingestion_batch_contexts SET hint_folder_id = ? WHERE chat_id = ? AND college_id = ?',
+          [Number(classification.matchedFolderId), scopedBatchContextKey(collegeId, chat.id), collegeId],
         ).catch(() => {});
 
         const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
@@ -1476,6 +1527,22 @@ export async function ingestTelegramBatch({
         `UPDATE ingestion_jobs SET status = 'failed', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         [errMsg, jobId],
       ).catch(() => {});
+      await recordContentManagerAudit(db, {
+        actorId: from?.id ?? null,
+        actorRole: 'system',
+        action: 'ai_content.ingestion_failed',
+        targetType: 'ingestion_job',
+        targetId: jobId,
+        details: { error: errMsg },
+      });
+      const ownerId = await resolveOwnerTelegramId(db, env).catch(() => null);
+      if (ownerId && bot?.sendMessage) {
+        await bot.sendMessage(
+          ownerId,
+          `❌ <b>فشلت معالجة ملف ضمن الدفعة ولم يُدرج.</b>\nالمهمة: <code>#${jobId}</code>\nالملف: <code>${esc(descriptor.originalFilename)}</code>\nالخطأ: <code>${esc(errMsg)}</code>`,
+          { parse_mode: 'HTML' },
+        ).catch(() => {});
+      }
       results[index] = { ok: false, status: 'failed', jobId, error: errMsg };
     }
   }
@@ -1507,17 +1574,28 @@ export async function executeOwnerApprovalDecision(
     target: jobId,
   });
 
+  const collegeId = String(env?.COLLEGE_ID || 'default');
   const jobRow = await get(
     db,
-    `SELECT id, batch_id, file_id, original_filename, detected_type, clean_title, extracted_metadata, status
-     FROM ingestion_jobs WHERE id = ?`,
-    [Number(jobId)],
+    `SELECT id, batch_id, file_id, original_filename, detected_type, clean_title, extracted_metadata, status, content_id
+     FROM ingestion_jobs WHERE id = ? AND college_id = ?`,
+    [Number(jobId), collegeId],
   );
   if (!jobRow) {
     return { ok: false, text: '⚠️ مهمة الاستيعاب غير موجودة.' };
   }
 
-  const [id, batchId, fileId, originalFilename, detectedType, cleanTitle, rawMeta] = jobRow;
+  const [id, batchId, fileId, originalFilename, detectedType, cleanTitle, rawMeta, jobStatus, existingContentId] = jobRow;
+  if (action !== 'postpone' && ['inserted', 'duplicate', 'rejected'].includes(String(jobStatus || '').toLowerCase())) {
+    return {
+      ok: true,
+      alreadyProcessed: true,
+      status: String(jobStatus),
+      contentId: existingContentId ? Number(existingContentId) : null,
+      text: `ℹ️ تمت معالجة هذا الطلب (#${id}) مسبقاً بحالة: <code>${esc(jobStatus)}</code>.`,
+    };
+  }
+
   let extractedMetadata = {};
   try {
     extractedMetadata = rawMeta ? JSON.parse(rawMeta) : {};
@@ -1528,8 +1606,8 @@ export async function executeOwnerApprovalDecision(
   const propRow = await get(
     db,
     `SELECT id, closest_parent_id, proposed_path_json, proposed_path_display
-     FROM structure_proposals WHERE job_id = ? ORDER BY id DESC LIMIT 1`,
-    [Number(id)],
+     FROM structure_proposals WHERE job_id = ? AND college_id = ? ORDER BY id DESC LIMIT 1`,
+    [Number(id), collegeId],
   );
 
   const hasCompleteAcademicMetadata = (meta) =>
@@ -1542,46 +1620,33 @@ export async function executeOwnerApprovalDecision(
       meta?.section,
     );
 
-  const hasCompleteAcademicFolderPath = async (folderId, meta = {}) => {
+  const hasCompleteAcademicFolderPath = async (folderId) => {
     const chain = await all(
       db,
-      `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
-         SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
+      `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, keywords, depth) AS (
+         SELECT id, parent_id, name, node_type, keywords, 0 FROM folders WHERE id = ?
          UNION ALL
-         SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
+         SELECT f.id, f.parent_id, f.name, f.node_type, f.keywords, fc.depth + 1
          FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
        )
-       SELECT id, parent_id, name, node_type FROM folder_chain`,
+       SELECT id, parent_id, name, node_type, keywords FROM folder_chain ORDER BY depth DESC`,
       [Number(folderId)],
     ).catch(() => []);
-    const types = new Set(chain.map((row) => String(row?.[3] || '').toLowerCase()));
-    const year = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'year');
-    const subject = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'subject');
-    const expectedPresenters = [
-      meta?.instructorName ? { name: String(meta.instructorName), nodeType: 'doctor' } : null,
-      meta?.contentProviderName ? { name: `مقدم الشروحات - ${String(meta.contentProviderName).replace(/^مقدم\s*الشروحات\s*[-:：]?\s*/i, '').trim()}`, nodeType: 'content_provider' } : null,
-    ].filter(Boolean);
-    if (!year || !subject || !expectedPresenters.length || !types.has('term')) return false;
-
-    const terms = await all(db, 'SELECT id FROM folders WHERE parent_id = ? AND node_type = ?', [Number(year[0]), 'term']).catch(() => []);
-    const modes = await all(db, 'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)', [Number(subject[0]), 'theory', 'practical']).catch(() => []);
-    if (terms.length < 2 || !modes.some((row) => row[1] === 'theory') || !modes.some((row) => row[1] === 'practical')) return false;
-
-    const presenterChecks = await Promise.all(expectedPresenters.flatMap((presenter) =>
-      modes.map(async (mode) => {
-        const rows = await all(
-          db,
-          'SELECT id FROM folders WHERE parent_id = ? AND node_type = ? AND name = ? LIMIT 1',
-          [Number(mode[0]), presenter.nodeType, presenter.name],
-        ).catch(() => []);
-        return rows.length > 0;
-      })
-    ));
-    const allPresentersExist = presenterChecks.length > 0 && presenterChecks.every(Boolean);
-    return Boolean(
-      allPresentersExist &&
-      ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].some((type) => types.has(type))
+    if (!chain.length) return false;
+    const roles = new Set(
+      chain.map((row) =>
+        inferFolderSemanticRole({ id: row[0], parentId: row[1], name: row[2], nodeType: row[3], keywords: row[4] }),
+      ),
     );
+    const leafRow = chain[chain.length - 1];
+    const leafNode = { id: leafRow[0], parentId: leafRow[1], name: leafRow[2], nodeType: leafRow[3], keywords: leafRow[4] };
+    if (!isMediaCompatibleWithFolder(detectedType, leafNode)) return false;
+
+    const hasSubject = roles.has('subject');
+    const hasMode = roles.has('theory') || roles.has('practical');
+    const hasPresenter = roles.has('doctor') || roles.has('content_provider');
+    const hasCategory = roles.has('category') || String(leafRow[3] || '').toLowerCase() === 'general';
+    return Boolean(hasSubject && hasMode && hasPresenter && hasCategory);
   };
 
   if (action === 'postpone') {
@@ -1636,7 +1701,7 @@ export async function executeOwnerApprovalDecision(
     if (!folderRow) {
       return { ok: false, text: '⚠️ القسم المختار غير موجود.' };
     }
-    if (!(await hasCompleteAcademicFolderPath(fid, extractedMetadata))) {
+    if (!(await hasCompleteAcademicFolderPath(fid))) {
       return { ok: false, status: 'incomplete_destination', text: '⚠️ الوجهة المختارة لا تطابق الهيكل المعتمد. يجب أن تحتوي على المادة ← النظري/العملي ← الدكتور/مقدم الشروحات ← فئة المحتوى. اختر قسماً مكتملاً أو استكمل إنشاء المسار.' };
     }
     const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
@@ -1673,19 +1738,47 @@ export async function executeOwnerApprovalDecision(
     if (!hasCompleteAcademicMetadata(extractedMetadata)) {
       return { ok: false, status: 'needs_owner_input', text: '⚠️ لا يمكن اعتماد هذا المسار بعد. أكمل اسم المادة، وحدد النظري/العملي، وأدخل اسم الدكتور أو مقدم الشروحات، وتأكد من تحديد فئة المحتوى.' };
     }
-    const closestParentId = propRow ? Number(propRow[1] || 0) : 0;
-    let segments = [];
-    try {
-      segments = propRow ? JSON.parse(propRow[2] || '[]') : [];
-    } catch {
-      segments = [];
-    }
-    if (!segments.length) {
+
+    // Reload authoritative live DB tree so any sections created since the proposal
+    // was queued are reused atomically instead of recreated or duplicated.
+    const liveTree = await loadAuthoritativeFolderTree(db);
+    const liveResolution = resolveAcademicHierarchyFromTree(
+      liveTree,
+      extractedMetadata,
+      { detectedType },
+    );
+
+    if (liveResolution.status === 'ambiguous') {
       return {
         ok: false,
         status: 'manual_routing_required',
-        text: '⚠️ لا يمكن إنشاء مسار تلقائياً لأن التصنيف لا يحتوي على عقد مقترحة آمنة. استخدم «اختيار قسم موجود يدوياً» لحسم الوجهة أولاً.',
+        text: `⚠️ ${esc(liveResolution.reason || 'الوجهة غامضة نظراً لتطابق أكثر من قسم في قاعدة البيانات.')} استخدم «اختيار قسم موجود يدوياً» لحسم الوجهة.`,
       };
+    }
+
+    let closestParentId = liveResolution.closestParentId || 0;
+    let segments = [];
+    if (liveResolution.status === 'exact_match' && liveResolution.matchedFolderId) {
+      segments = [];
+    } else {
+      const freshSegments = buildMissingSegmentsFromParent(liveTree, closestParentId, extractedMetadata);
+      if (freshSegments.length > 0) {
+        segments = freshSegments;
+      } else {
+        closestParentId = propRow ? Number(propRow[1] || 0) : 0;
+        try {
+          segments = propRow ? JSON.parse(propRow[2] || '[]') : [];
+        } catch {
+          segments = [];
+        }
+      }
+      if (!segments.length) {
+        return {
+          ok: false,
+          status: 'manual_routing_required',
+          text: '⚠️ لا يمكن إنشاء مسار تلقائياً لأن التصنيف لا يحتوي على عقد مقترحة آمنة. استخدم «اختيار قسم موجود يدوياً» لحسم الوجهة أولاً.',
+        };
+      }
     }
 
     let siblingJobs = [];
@@ -1694,32 +1787,40 @@ export async function executeOwnerApprovalDecision(
         db,
         `SELECT id, file_id, original_filename, detected_type, clean_title, extracted_metadata
          FROM ingestion_jobs
-         WHERE batch_id = ? AND status = 'pending_approval' AND id != ?
+         WHERE college_id = ? AND batch_id = ? AND status = 'pending_approval' AND id != ?
          ORDER BY sequence_no ASC, id ASC`,
-        [String(batchId), Number(id)],
+        [collegeId, String(batchId), Number(id)],
       );
       const incompleteSibling = siblingJobs.find((sJob) => {
         let siblingMeta = {};
         try { siblingMeta = sJob[5] ? JSON.parse(sJob[5]) : {}; } catch { siblingMeta = {}; }
         return !hasCompleteAcademicMetadata(siblingMeta) ||
+          String(siblingMeta.level || '') !== String(extractedMetadata.level || '') ||
+          String(siblingMeta.term || '') !== String(extractedMetadata.term || '') ||
+          String(siblingMeta.block || '') !== String(extractedMetadata.block || '') ||
           String(siblingMeta.subject || '') !== String(extractedMetadata.subject || '') ||
           String(siblingMeta.teachingMode || '') !== String(extractedMetadata.teachingMode || '') ||
           String(siblingMeta.section || '') !== String(extractedMetadata.section || '') ||
           String(siblingMeta.instructorName || siblingMeta.contentProviderName || '') !== String(extractedMetadata.instructorName || extractedMetadata.contentProviderName || '');
       });
       if (incompleteSibling) {
-        return { ok: false, status: 'batch_review_required', text: `⚠️ لا يمكن اعتماد الدفعة كلها لأن الملف #${incompleteSibling[0]} لا يملك بيانات أكاديمية مكتملة أو لا يطابق المادة/النظري-العملي. اعتمد الملف الحالي منفرداً ثم راجع بقية الملفات.` };
+        return { ok: false, status: 'batch_review_required', text: `⚠️ لا يمكن اعتماد الدفعة كلها لأن الملف #${incompleteSibling[0]} لا يملك بيانات أكاديمية مكتملة أو لا يطابق المستوى/الفصل/البلوك/المادة/النظري-العملي. اعتمد الملف الحالي منفرداً ثم راجع بقية الملفات.` };
       }
     }
 
-    const created = await ownerCreateAcademicHierarchyChain(db, env, {
-      ownerId: Number(ownerId),
-      actorRole: 'owner',
-      parentFolderId: closestParentId,
-      segments,
-    });
+    let leafFolderId;
+    if (liveResolution.status === 'exact_match' && liveResolution.matchedFolderId) {
+      leafFolderId = Number(liveResolution.matchedFolderId);
+    } else {
+      const created = await ownerCreateAcademicHierarchyChain(db, env, {
+        ownerId: Number(ownerId),
+        actorRole: 'owner',
+        parentFolderId: closestParentId,
+        segments,
+      });
+      leafFolderId = created.leafFolderId;
+    }
 
-    const leafFolderId = created.leafFolderId;
     const inserted = await insertAndArchiveClassifiedResource(db, bot, env, {
       jobId: id,
       folderId: leafFolderId,
@@ -1733,10 +1834,11 @@ export async function executeOwnerApprovalDecision(
     });
 
     if (propRow) {
+      const propStatus = liveResolution.status === 'exact_match' ? 'routed_existing' : 'approved';
       await run(
         db,
-        "UPDATE structure_proposals SET status = 'approved', decided_by = ?, decided_at = CURRENT_TIMESTAMP, created_folder_id = ? WHERE id = ?",
-        [Number(ownerId), leafFolderId, Number(propRow[0])],
+        'UPDATE structure_proposals SET status = ?, decided_by = ?, decided_at = CURRENT_TIMESTAMP, created_folder_id = ? WHERE id = ?',
+        [propStatus, Number(ownerId), leafFolderId, Number(propRow[0])],
       );
     }
 
@@ -1748,6 +1850,20 @@ export async function executeOwnerApprovalDecision(
           sMeta = sJob[5] ? JSON.parse(sJob[5]) : {};
         } catch {
           sMeta = {};
+        }
+        const sibDup = await findDuplicateResource(db, {
+          collegeId,
+          fileId: sJob[1],
+          folderId: leafFolderId,
+          cleanTitle: sJob[4] || sJob[2] || '',
+        });
+        if (sibDup.isDuplicate) {
+          await run(
+            db,
+            "UPDATE ingestion_jobs SET status = 'duplicate', status_reason = ?, matched_folder_id = ?, duplicate_of_content_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [sibDup.reason, leafFolderId, sibDup.duplicateOfContentId, Number(sJob[0])],
+          ).catch(() => {});
+          continue;
         }
         await insertAndArchiveClassifiedResource(db, bot, env, {
           jobId: Number(sJob[0]),
@@ -1762,8 +1878,8 @@ export async function executeOwnerApprovalDecision(
         });
         await run(
           db,
-          "UPDATE structure_proposals SET status = 'approved', decided_by = ?, decided_at = CURRENT_TIMESTAMP, created_folder_id = ? WHERE job_id = ?",
-          [Number(ownerId), leafFolderId, Number(sJob[0])],
+          "UPDATE structure_proposals SET status = 'approved', decided_by = ?, decided_at = CURRENT_TIMESTAMP, created_folder_id = ? WHERE job_id = ? AND college_id = ?",
+          [Number(ownerId), leafFolderId, Number(sJob[0]), collegeId],
         ).catch(() => {});
         batchInsertedCount += 1;
       }
@@ -1798,7 +1914,7 @@ export async function executeOwnerApprovalDecision(
       contentId: inserted.contentId,
       batchInsertedCount,
       text:
-        `✅ <b>تم اعتماد إنشاء المسار الأكاديمي وإدراج ${batchInsertedCount > 1 ? `الدفعة (${batchInsertedCount} ملفات)` : 'الملف'} وأرشفتها بنجاح!</b>\n\n` +
+        `✅ <b>تم اعتماد ${liveResolution.status === 'exact_match' ? 'الوجهة الموجودة' : 'إنشاء المسار الأكاديمي'} وإدراج ${batchInsertedCount > 1 ? `الدفعة (${batchInsertedCount} ملفات)` : 'الملف'} وأرشفتها بنجاح!</b>\n\n` +
         `🧭 المسار المعتمد: <code>${esc(pathDisplay)}</code> (#${leafFolderId})\n` +
         `📄 المورد: <b>${esc(cleanTitle || originalFilename)}</b>`,
     };
@@ -1821,8 +1937,8 @@ export async function retryFailedIngestionJobs(db, bot, env, { ownerId, jobId = 
   const rows = jobId
     ? await all(
         db,
-        "SELECT id, file_id, file_unique_id, original_filename, detected_type, mime_type, file_size, caption, batch_id FROM ingestion_jobs WHERE id = ? AND status = 'failed'",
-        [Number(jobId)],
+        "SELECT id, file_id, file_unique_id, original_filename, detected_type, mime_type, file_size, caption, batch_id FROM ingestion_jobs WHERE college_id = ? AND id = ? AND status = 'failed'",
+        [collegeId, Number(jobId)],
       )
     : await all(
         db,

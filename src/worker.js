@@ -1214,7 +1214,7 @@ async function dispatchTelegramUpdate(update, { env }) {
     if (proposalEditReply) return proposalEditReply;
 
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      const forwardedOrigin = ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || null;
+      const forwardedOrigin = ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.forward_origin?.sender_chat || null;
       const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat)) || (forwardedOrigin && (await isConfiguredInputGroup(ctx.db, forwardedOrigin)));
       if (configuredInput) {
         await ingestTelegramAcademicMessage({
@@ -1267,7 +1267,7 @@ async function dispatchTelegramUpdate(update, { env }) {
     if (ctx.userData?.cm_waiting_input_channel && (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
       ctx.userData.cm_waiting_input_channel = false;
       const fwdChat =
-        ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.sender_chat;
+        ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.forward_origin?.sender_chat || ctx.message?.sender_chat;
       const targetId = fwdChat?.id
         ? String(fwdChat.id)
         : fwdChat?.username
@@ -1448,7 +1448,7 @@ async function dispatchTelegramUpdate(update, { env }) {
 
   handlers.media = async (ctx) => {
     if (ctx.message?.chat?.type && ctx.message.chat.type !== 'private') {
-      const forwardedOrigin = ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || null;
+      const forwardedOrigin = ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.forward_origin?.sender_chat || null;
       const configuredInput = isDedicatedContentManagerMode(env) || (await isConfiguredInputGroup(ctx.db, ctx.message.chat)) || (forwardedOrigin && (await isConfiguredInputGroup(ctx.db, forwardedOrigin)));
       if (configuredInput) {
         await ingestTelegramAcademicMessage({
@@ -1478,7 +1478,7 @@ async function dispatchTelegramUpdate(update, { env }) {
     if (ctx.userData?.cm_waiting_input_channel && (await isStrictPlatformOwner(ctx.db, ctx.from?.id, env))) {
       ctx.userData.cm_waiting_input_channel = false;
       const fwdChat =
-        ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.sender_chat;
+        ctx.message?.forward_from_chat || ctx.message?.forward_origin?.chat || ctx.message?.forward_origin?.sender_chat || ctx.message?.sender_chat;
       if (fwdChat?.id || fwdChat?.username) {
         const res = await registerAuthorizedInputSource(ctx.db, env, {
           ownerId: ctx.from.id,

@@ -62,6 +62,11 @@ import {
   ROLE_LABELS,
   permissionsToString,
 } from '../constants.js';
+import {
+  doesFolderMatchFacet,
+  inferFolderSemanticRole,
+  normalizeAcademicToken,
+} from '../contentManager/taxonomy.js';
 
 const kb = (rows) => ({ inline_keyboard: rows });
 const btn = (text, callback_data) => ({ text, callback_data });
@@ -253,6 +258,30 @@ export async function createWorkerFolder(db, user, parentId, name, nodeType = 'g
   const cleanName = String(name ?? '').trim();
   if (!cleanName) return { ok: false, text: '⚠️ اسم القسم لا يمكن أن يكون فارغاً.' };
   const pid = Number(parentId) || 0;
+  const normTarget = normalizeAcademicToken(cleanName);
+  const siblings = await all(
+    db,
+    pid > 0
+      ? 'SELECT id, name, node_type, keywords FROM folders WHERE parent_id = ?'
+      : 'SELECT id, name, node_type, keywords FROM folders WHERE parent_id IS NULL OR parent_id = 0',
+    pid > 0 ? [pid] : [],
+  ).catch(() => []);
+  const reqRole = inferFolderSemanticRole({ name: cleanName, node_type: nodeType });
+  for (const [sid, sname, stype, skw] of siblings) {
+    if (normalizeAcademicToken(sname) === normTarget && normTarget) {
+      return { ok: true, reused: true, folderId: Number(sid), parentId: pid };
+    }
+    if (reqRole !== 'general') {
+      const sNode = { id: Number(sid), name: sname, nodeType: stype, keywords: skw };
+      const sRole = inferFolderSemanticRole(sNode);
+      if (sRole === reqRole || sRole === 'general') {
+        const facetVal = reqRole === 'theory' || reqRole === 'practical' ? reqRole : cleanName;
+        if (doesFolderMatchFacet(sNode, reqRole, facetVal) >= 8) {
+          return { ok: true, reused: true, folderId: Number(sid), parentId: pid };
+        }
+      }
+    }
+  }
   const accepts = pid > 0 && nodeType !== 'general' ? 1 : 0;
   const newId = await addFolder(db, pid, cleanName, nodeType, accepts);
   return { ok: true, folderId: newId, parentId: pid };
@@ -1006,11 +1035,31 @@ async function ensureFolderChainInD1(db, chainSpecs = []) {
     const rawName = String(Array.isArray(spec) ? spec[0] : (spec?.name ?? spec ?? '')).trim();
     const nodeType = String(Array.isArray(spec) ? (spec[1] || 'general') : (spec?.node_type || 'general')).trim();
     if (!rawName) continue;
-    const existing = parentId === null
-      ? await get(db, 'SELECT id FROM folders WHERE (parent_id IS NULL OR parent_id = 0) AND name = ? LIMIT 1', [rawName])
-      : await get(db, 'SELECT id FROM folders WHERE parent_id = ? AND name = ? LIMIT 1', [parentId, rawName]);
-    if (existing?.[0]) {
-      parentId = Number(existing[0]);
+    const siblings = parentId === null
+      ? await all(db, 'SELECT id, name, node_type, keywords FROM folders WHERE parent_id IS NULL OR parent_id = 0', [])
+      : await all(db, 'SELECT id, name, node_type, keywords FROM folders WHERE parent_id = ?', [parentId]);
+    const normTarget = normalizeAcademicToken(rawName);
+    const reqRole = inferFolderSemanticRole({ name: rawName, node_type: nodeType });
+    let matchedId = null;
+    for (const [sid, sname, stype, skw] of siblings) {
+      if (String(sname || '').trim() === rawName || (normTarget && normalizeAcademicToken(sname) === normTarget)) {
+        matchedId = Number(sid);
+        break;
+      }
+      if (reqRole !== 'general') {
+        const sNode = { id: Number(sid), name: sname, nodeType: stype, keywords: skw };
+        const sRole = inferFolderSemanticRole(sNode);
+        if (sRole === reqRole || sRole === 'general') {
+          const facetVal = reqRole === 'theory' || reqRole === 'practical' ? reqRole : rawName;
+          if (doesFolderMatchFacet(sNode, reqRole, facetVal) >= 8) {
+            matchedId = Number(sid);
+            break;
+          }
+        }
+      }
+    }
+    if (matchedId !== null) {
+      parentId = matchedId;
     } else {
       const ins = await run(
         db,

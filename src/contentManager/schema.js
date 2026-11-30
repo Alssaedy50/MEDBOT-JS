@@ -7,6 +7,13 @@
 
 import { all, get, run } from '../db/d1/core.js';
 import { addFolder, updateFolderName } from '../db/d1/registry.js';
+import {
+  doesFolderMatchFacet,
+  inferFolderSemanticRole,
+  normalizeAcademicToken,
+} from './taxonomy.js';
+
+export { normalizeAcademicToken };
 
 export const CONTENT_MANAGER_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS ingestion_sources (
@@ -89,6 +96,7 @@ export const CONTENT_MANAGER_SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_ing_jobs_fid ON ingestion_jobs(college_id, file_id)`,
   `CREATE INDEX IF NOT EXISTS idx_struct_prop_status ON structure_proposals(college_id, status, id DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_struct_prop_job ON structure_proposals(job_id)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_folders_parent_name ON folders(COALESCE(parent_id, 0), LOWER(TRIM(name)))`,
 ];
 
 const initializedDbs = new WeakSet();
@@ -281,22 +289,62 @@ export async function ownerCreateAcademicHierarchyChain(
        SELECT id, node_type, name FROM folder_chain ORDER BY depth ASC`,
       [currentParentId],
     ).catch(() => []);
-    currentYearId = Number(ancestorNodes.find((row) => String(row?.[1] || '').toLowerCase() === 'year')?.[0] || 0) || null;
-    currentSubjectId = Number(ancestorNodes.find((row) => String(row?.[1] || '').toLowerCase() === 'subject')?.[0] || 0) || null;
-    currentTeachingModeId = Number(ancestorNodes.find((row) => ['theory', 'practical'].includes(String(row?.[1] || '').toLowerCase()))?.[0] || 0) || null;
+    currentYearId = Number(ancestorNodes.find((row) => inferFolderSemanticRole({ id: row?.[0], nodeType: row?.[1], name: row?.[2] }) === 'year')?.[0] || 0) || null;
+    currentSubjectId = Number(ancestorNodes.find((row) => inferFolderSemanticRole({ id: row?.[0], nodeType: row?.[1], name: row?.[2] }) === 'subject')?.[0] || 0) || null;
+    currentTeachingModeId = Number(ancestorNodes.find((row) => ['theory', 'practical'].includes(inferFolderSemanticRole({ id: row?.[0], nodeType: row?.[1], name: row?.[2] })))?.[0] || 0) || null;
   }
 
+  const mapNodeTypeToRole = (nodeType, cleanName) => {
+    const nt = String(nodeType || 'general').toLowerCase();
+    if (['year', 'term', 'block', 'subject', 'theory', 'practical', 'doctor', 'content_provider'].includes(nt)) {
+      return nt;
+    }
+    return inferFolderSemanticRole({ nodeType: nt, name: cleanName });
+  };
+
   const ensureChild = async (parentId, name, nodeType) => {
-    const siblings = await all(
-      db,
-      'SELECT id, name, node_type FROM folders WHERE COALESCE(parent_id, 0) = ?',
-      [Number(parentId) || 0],
-    );
-    const existing = siblings.find((row) => normalizeAcademicToken(row[1]) === normalizeAcademicToken(name));
+    const pid = Number(parentId) || 0;
+    const semanticRole = mapNodeTypeToRole(nodeType, name);
+    const findSibling = async () => {
+      const siblings = await all(
+        db,
+        'SELECT id, name, node_type, keywords FROM folders WHERE COALESCE(parent_id, 0) = ?',
+        [pid],
+      );
+      return siblings.find((row) => {
+        if (normalizeAcademicToken(row[1]) === normalizeAcademicToken(name)) return true;
+        if (semanticRole && semanticRole !== 'general') {
+          const siblingNode = {
+            id: Number(row[0]),
+            parentId: pid,
+            name: String(row[1] || ''),
+            nodeType: String(row[2] || 'general'),
+            keywords: String(row[3] || ''),
+          };
+          const siblingRole = inferFolderSemanticRole(siblingNode);
+          if (siblingRole === semanticRole || siblingRole === 'general') {
+            return doesFolderMatchFacet(siblingNode, semanticRole, name, { allowPartialDoctor: false }) >= 8;
+          }
+        }
+        return false;
+      });
+    };
+
+    const existing = await findSibling();
     if (existing) return Number(existing[0]);
-    const id = Number(await addFolder(db, Number(parentId) || 0, name, nodeType, 0));
-    createdFolders.push({ id, name, nodeType, parentId: Number(parentId) || 0 });
-    return id;
+
+    try {
+      const id = Number(await addFolder(db, pid, name, nodeType, 0));
+      createdFolders.push({ id, name, nodeType, parentId: pid });
+      return id;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (/unique|constraint/i.test(msg)) {
+        const retryExisting = await findSibling();
+        if (retryExisting) return Number(retryExisting[0]);
+      }
+      throw err;
+    }
   };
 
   if (currentYearId) {
@@ -308,11 +356,11 @@ export async function ownerCreateAcademicHierarchyChain(
     const theoryId = await ensureChild(currentSubjectId, 'النظري', 'theory');
     const practicalId = await ensureChild(currentSubjectId, 'العملي', 'practical');
     const presenterAncestors = ancestorNodes
-      .filter((row) => ['doctor', 'content_provider'].includes(String(row?.[1] || '').toLowerCase()))
+      .filter((row) => ['doctor', 'content_provider'].includes(inferFolderSemanticRole({ id: row?.[0], nodeType: row?.[1], name: row?.[2] })))
       .reverse();
     for (const presenter of presenterAncestors) {
       const presenterName = String(presenter?.[2] || '').trim();
-      const presenterType = String(presenter?.[1] || '').toLowerCase();
+      const presenterType = inferFolderSemanticRole({ id: presenter?.[0], nodeType: presenter?.[1], name: presenterName });
       if (!presenterName) continue;
       await ensureChild(theoryId, presenterName, presenterType);
       await ensureChild(practicalId, presenterName, presenterType);
@@ -339,15 +387,18 @@ export async function ownerCreateAcademicHierarchyChain(
       const presenterParentId = currentTeachingModeId || currentParentId;
       const presenterId = await ensureChild(presenterParentId, cleanName, nodeType);
       currentParentId = presenterId;
-      if (currentSubjectId && currentTeachingModeId) {
-        const modeRows = await all(
+      if (currentSubjectId) {
+        const subjectChildren = await all(
           db,
-          'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)',
-          [currentSubjectId, 'theory', 'practical'],
+          'SELECT id, name, node_type FROM folders WHERE parent_id = ?',
+          [currentSubjectId],
         ).catch(() => []);
+        const modeRows = subjectChildren.filter((r) =>
+          ['theory', 'practical'].includes(inferFolderSemanticRole({ id: r[0], name: r[1], nodeType: r[2] })),
+        );
         for (const modeRow of modeRows) {
           const siblingModeId = Number(modeRow[0]);
-          if (siblingModeId === currentTeachingModeId) continue;
+          if (siblingModeId === presenterParentId) continue;
           await ensureChild(siblingModeId, cleanName, nodeType);
         }
       }
@@ -430,17 +481,4 @@ export async function ownerDeleteAcademicFolder(
     targetId: fid,
   });
   return true;
-}
-
-export function normalizeAcademicToken(value) {
-  return String(value ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه')
-    .replace(/ى/g, 'ي')
-    .replace(/[\u064B-\u065F\u0670]/g, '')
-    .replace(/[_\-./\\()[\]{}:;,،؟?!]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 }

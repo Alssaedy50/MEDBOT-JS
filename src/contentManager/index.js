@@ -38,6 +38,12 @@ import {
   toStorageFileType,
 } from './classifier.js';
 import {
+  canonicalizeFacetEntry,
+  doesFolderMatchFacet,
+  inferFolderSemanticRole,
+  resolveAcademicHierarchyFromTree,
+} from './taxonomy.js';
+import {
   executeOwnerApprovalDecision,
   findDuplicateResource,
   ingestTelegramAcademicMessage,
@@ -245,20 +251,21 @@ export async function handleContentManagerChannelPost(update, { db, bot, env = {
 
 const escapeContentManagerHtml = (value) => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-async function loadProposalEditDraft(db, jobId) {
+async function loadProposalEditDraft(db, jobId, env = {}) {
+  const collegeId = String(env?.COLLEGE_ID || 'default');
   return get(
     db,
     `SELECT j.id, j.clean_title, j.detected_type, j.extracted_metadata,
             p.id, p.closest_parent_id, p.proposed_path_json, p.proposed_path_display, p.reason
      FROM ingestion_jobs j
      LEFT JOIN structure_proposals p ON p.job_id = j.id
-     WHERE j.id = ? ORDER BY p.id DESC LIMIT 1`,
-    [Number(jobId)],
+     WHERE j.id = ? AND j.college_id = ? ORDER BY p.id DESC LIMIT 1`,
+    [Number(jobId), collegeId],
   );
 }
 
-async function buildProposalEditMenu(db, jobId) {
-  const row = await loadProposalEditDraft(db, jobId);
+async function buildProposalEditMenu(db, jobId, env = {}) {
+  const row = await loadProposalEditDraft(db, jobId, env);
   if (!row) {
     return {
       text: '⚠️ طلب الإدراج غير موجود.',
@@ -269,6 +276,17 @@ async function buildProposalEditMenu(db, jobId) {
   let meta = {};
   try { segments = JSON.parse(row[6] || '[]'); } catch { segments = []; }
   try { meta = JSON.parse(row[3] || '{}'); } catch { meta = {}; }
+
+  const tree = await loadAuthoritativeFolderTree(db);
+  const liveResolution = resolveAcademicHierarchyFromTree(tree, meta, { detectedType: row[2] || 'doc' });
+  const isExactExisting = liveResolution.status === 'exact_match' && Boolean(liveResolution.matchedNode);
+  const isAmbiguous = liveResolution.status === 'ambiguous';
+
+  const displayDestination = isExactExisting
+    ? liveResolution.matchedNode.fullPath
+    : isAmbiguous
+      ? `⚠️ ملتبس (${(liveResolution.ambiguousCandidates || []).slice(0, 2).map((c) => c.fullPath).join(' | ')})`
+      : (row[7] || 'بحاجة إلى استكمال');
 
   const lines = [
     `🧭 <b>مراجعة بيانات الملف (#${row[0]})</b>`,
@@ -282,9 +300,13 @@ async function buildProposalEditMenu(db, jobId) {
     `🧑‍🏫 مقدم الشروحات/المصدر: <b>${escapeContentManagerHtml(meta.contentProviderName || 'غير محدد')}</b>`,
     `📖 المسار: <b>${meta.teachingMode === 'practical' ? 'العملي' : meta.teachingMode === 'theory' ? 'النظري' : 'غير محدد'}</b>`,
     `📂 القسم: <b>${escapeContentManagerHtml(meta.section || 'غير محدد')}</b>`,
-    `🧱 المسار المقترح: <code>${escapeContentManagerHtml(row[7] || 'بحاجة إلى استكمال')}</code>`,
+    `${isExactExisting ? '✅ الوجهة الموجودة في القاعدة' : '🧱 المسار المقترح'}: <code>${escapeContentManagerHtml(displayDestination)}</code>`,
     '',
-    'اختر عنصراً لتعديله. بعد كل تعديل ستعود إلى هذه القائمة لتكمل بقية البيانات بالتسلسل.',
+    isExactExisting
+      ? 'القسم مطابق لمجلد موجود بالفعل في قاعدة البيانات — يمكنك إدراج الملف فيه مباشرة دون إنشاء أي قسم جديد.'
+      : isAmbiguous
+        ? 'توجد أكثر من وجهة مطابقة في القاعدة؛ حدد المعلومة الفارقة أو اختر الوجهة يدوياً.'
+        : 'اختر عنصراً لتعديله. بعد كل تعديل ستعود إلى هذه القائمة لتكمل بقية البيانات بالتسلسل.',
   ];
   const keyboard = [
     [{ text: '✏️ المستوى الدراسي', callback_data: `cm_app_edit_field:${jobId}:level` }],
@@ -298,15 +320,19 @@ async function buildProposalEditMenu(db, jobId) {
     [{ text: '✏️ عنوان الملف', callback_data: `cm_app_edit_field:${jobId}:title` }],
     [{ text: '🎞 تغيير نوع المحتوى', callback_data: `cm_app_type_menu:${jobId}` }],
   ];
-  for (let index = 0; index < segments.length; index++) {
-    const segment = segments[index] || {};
-    keyboard.push([{
-      text: `✏️ تعديل اسم: ${escapeContentManagerHtml(String(segment.name || 'قسم غير مسمى').slice(0, 30))}`,
-      callback_data: `cm_app_edit_segment:${jobId}:${index}`,
-    }]);
+  if (!isExactExisting && !isAmbiguous) {
+    for (let index = 0; index < segments.length; index++) {
+      const segment = segments[index] || {};
+      keyboard.push([{
+        text: `✏️ تعديل اسم: ${escapeContentManagerHtml(String(segment.name || 'قسم غير مسمى').slice(0, 30))}`,
+        callback_data: `cm_app_edit_segment:${jobId}:${index}`,
+      }]);
+    }
   }
   keyboard.push([{ text: '📂 اختيار وجهة موجودة', callback_data: `cm_app_pick:${jobId}:0` }]);
-  if (segments.length && meta.level && meta.term && meta.subject && meta.teachingMode && (meta.instructorName || meta.contentProviderName) && meta.section) {
+  if (isExactExisting) {
+    keyboard.push([{ text: '✅ القسم موجود بالفعل — إدراج هنا الآن', callback_data: `cm_app_route:${jobId}:${liveResolution.matchedNode.id}` }]);
+  } else if (!isAmbiguous && segments.length && meta.level && meta.term && meta.subject && meta.teachingMode && (meta.instructorName || meta.contentProviderName) && meta.section) {
     keyboard.push([{ text: '✅ اعتماد إنشاء المسار وإدراج الملف', callback_data: `cm_app_create:${jobId}` }]);
   }
   keyboard.push([{ text: '⬅️ تفاصيل الطلب', callback_data: `cm_app_view:${jobId}` }]);
@@ -346,21 +372,11 @@ async function buildProposalPathDisplay(db, parentId, segments) {
 }
 
 async function reconcileProposalSegments(db, parentId, meta, detectedType, existingSegments = []) {
-  const ancestorRows = Number(parentId) > 0
-    ? await all(
-        db,
-        `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
-           SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
-           UNION ALL
-           SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
-           FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
-         )
-         SELECT name, node_type FROM folder_chain`,
-        [Number(parentId)],
-      ).catch(() => [])
-    : [];
-  const ancestorNames = new Set(ancestorRows.map((row) => String(row?.[0] || '').trim().toLowerCase()));
-  const ancestorTypes = new Set(ancestorRows.map((row) => String(row?.[1] || '').trim().toLowerCase()));
+  const tree = await loadAuthoritativeFolderTree(db);
+  const parentNode = Number(parentId) > 0 ? tree.byId.get(Number(parentId)) || null : null;
+  const ancestorNodes = parentNode?.chain || [];
+  const ancestorNames = new Set(ancestorNodes.map((n) => normalizeAcademicToken(n.name)));
+  const ancestorRoles = new Set(ancestorNodes.map((n) => inferFolderSemanticRole(n, tree)).filter((r) => r !== 'general'));
   const existing = Array.isArray(existingSegments) ? existingSegments : [];
   const categoryTypes = ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','summaries','mcq','books','slides','transcripts','links'];
   const desired = [
@@ -377,7 +393,7 @@ async function reconcileProposalSegments(db, parentId, meta, detectedType, exist
   for (const segment of existing) {
     const nodeType = String(segment?.nodeType || 'general').toLowerCase();
     if (categoryTypes.includes(nodeType) || ['year','term','block','subject','theory','practical','doctor','content_provider'].includes(nodeType)) continue;
-    if (!desired.some((item) => String(item.name).trim().toLowerCase() === String(segment?.name || '').trim().toLowerCase())) {
+    if (!desired.some((item) => normalizeAcademicToken(item.name) === normalizeAcademicToken(segment?.name || ''))) {
       desired.push({ name: String(segment.name || '').trim(), nodeType });
     }
   }
@@ -387,34 +403,78 @@ async function reconcileProposalSegments(db, parentId, meta, detectedType, exist
     : existing.find((segment) => categoryTypes.includes(String(segment?.nodeType || '').toLowerCase()));
   if (section?.name) desired.push({ name: section.name, nodeType: section.nodeType || 'document' });
 
-  const seenTypes = new Set(ancestorTypes);
+  const seenTypes = new Set(ancestorRoles);
   const seenNames = new Set(ancestorNames);
   return desired.filter((segment) => {
     const type = String(segment.nodeType || '').toLowerCase();
+    const semanticType = categoryTypes.includes(type) ? 'category' : type;
     const name = String(segment.name || '').trim();
-    if (!name || seenTypes.has(type) || seenNames.has(name.toLowerCase())) return false;
-    seenTypes.add(type);
-    seenNames.add(name.toLowerCase());
+    const normName = normalizeAcademicToken(name);
+    if (!name || !normName || seenTypes.has(semanticType) || seenNames.has(normName)) return false;
+    // Also reject if any ancestor matches this segment via bilingual taxonomy equivalence
+    const ancestorFacetMatch = ancestorNodes.some((anc) => {
+      const ancRole = inferFolderSemanticRole(anc, tree);
+      if (ancRole !== semanticType && ancRole !== 'general') return false;
+      return doesFolderMatchFacet(anc, semanticType, name) > 0;
+    });
+    if (ancestorFacetMatch) return false;
+    seenTypes.add(semanticType);
+    seenNames.add(normName);
     return true;
   });
 }
 
 function canonicalAcademicFacet(value, group) {
   const raw = String(value || '').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const token = normalizeAcademicToken(raw);
-  const entries = BILINGUAL_ACADEMIC_LEXICON[group] || [];
-  const matched = entries.find((entry) =>
-    [entry.canonical, ...(entry.terms || [])].some((candidate) => {
-      const candidateToken = normalizeAcademicToken(candidate);
-      return candidateToken === token ||
-        (token.length >= 4 && (token.includes(candidateToken) || candidateToken.includes(token)));
-    })
-  );
+  const matched = canonicalizeFacetEntry(group, raw);
   return matched ? { name: matched.canonical, nodeType: matched.nodeType } : { name: raw, nodeType: null };
 }
 
-async function saveProposalEdit(db, jobId, field, value) {
-  const row = await loadProposalEditDraft(db, jobId);
+async function resolveProposalDraftAgainstLiveTree(db, { meta, detectedType, currentParentId: _currentParentId = 0, existingSegments = [] }) {
+  const tree = await loadAuthoritativeFolderTree(db);
+  const liveResolution = resolveAcademicHierarchyFromTree(tree, meta, { detectedType });
+
+  if (liveResolution.status === 'exact_match' && liveResolution.matchedNode) {
+    return {
+      parentId: Number(liveResolution.matchedNode.parentId || 0),
+      segments: [],
+      pathDisplay: liveResolution.matchedNode.fullPath,
+      reason: liveResolution.reason,
+      matchedFolderId: liveResolution.matchedNode.id,
+      liveResolution,
+    };
+  }
+
+  if (liveResolution.status === 'ambiguous') {
+    return {
+      parentId: Number(liveResolution.closestParentId || 0),
+      segments: [],
+      pathDisplay: `⚠️ ملتبس (${(liveResolution.ambiguousCandidates || []).slice(0, 2).map((c) => c.fullPath).join(' | ')})`,
+      reason: liveResolution.reason,
+      matchedFolderId: null,
+      liveResolution,
+    };
+  }
+
+  const nextParentId = liveResolution.closestParentId > 0
+    ? Number(liveResolution.closestParentId)
+    : 0;
+  const segments = liveResolution.missingSegments.length > 0
+    ? liveResolution.missingSegments
+    : await reconcileProposalSegments(db, nextParentId, meta, detectedType, existingSegments);
+  const pathDisplay = await buildProposalPathDisplay(db, nextParentId, segments);
+  return {
+    parentId: nextParentId,
+    segments,
+    pathDisplay,
+    reason: liveResolution.reason || 'مسار بحاجة لموافقة المالك',
+    matchedFolderId: null,
+    liveResolution,
+  };
+}
+
+async function saveProposalEdit(db, jobId, field, value, env = {}) {
+  const row = await loadProposalEditDraft(db, jobId, env);
   if (!row) return { ok: false, message: 'لم أجد طلب الإدراج المرتبط بهذه الجلسة.' };
   const detectedType = String(row[2] || 'doc');
   const meta = (() => { try { return JSON.parse(row[3] || '{}'); } catch { return {}; } })();
@@ -423,7 +483,6 @@ async function saveProposalEdit(db, jobId, field, value) {
   let segments = parseProposalSegments(row[6]);
   const cleanValue = String(value || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   if (!cleanValue) return { ok: false, message: 'الاسم فارغ. أرسل اسماً صحيحاً.' };
-  if (['level', 'term', 'block', 'subject'].includes(field)) parentId = 0;
 
   if (field === 'level') {
     const normalizedLevel = canonicalAcademicFacet(cleanValue, 'levels').name;
@@ -535,8 +594,16 @@ async function saveProposalEdit(db, jobId, field, value) {
     return { ok: false, message: 'حقل التعديل غير معروف.' };
   }
 
-  segments = await reconcileProposalSegments(db, parentId, meta, detectedType, segments);
-  const pathDisplay = await buildProposalPathDisplay(db, parentId, segments);
+  const resolved = await resolveProposalDraftAgainstLiveTree(db, {
+    meta,
+    detectedType,
+    currentParentId: parentId,
+    existingSegments: segments,
+  });
+  parentId = resolved.parentId;
+  segments = resolved.segments;
+  const pathDisplay = resolved.pathDisplay;
+
   await run(
     db,
     'UPDATE ingestion_jobs SET extracted_metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
@@ -545,11 +612,11 @@ async function saveProposalEdit(db, jobId, field, value) {
   if (proposalId) {
     await run(
       db,
-      'UPDATE structure_proposals SET closest_parent_id = ?, proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ? WHERE id = ?',
-      [parentId, JSON.stringify(segments), pathDisplay, JSON.stringify(meta), proposalId],
+      'UPDATE structure_proposals SET closest_parent_id = ?, proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ?, reason = COALESCE(?, reason) WHERE id = ?',
+      [parentId, JSON.stringify(segments), pathDisplay, JSON.stringify(meta), resolved.reason || null, proposalId],
     );
   }
-  return { ok: true, pathDisplay };
+  return { ok: true, pathDisplay, matchedFolderId: resolved.matchedFolderId, parentId, segments };
 }
 
 /**
@@ -571,11 +638,11 @@ export async function handleContentManagerOwnerMessage(ctx, bot, env = {}) {
       parse_mode: 'HTML',
     });
   }
-  const result = await saveProposalEdit(ctx.db, Number(session.jobId), String(session.field), answer);
+  const result = await saveProposalEdit(ctx.db, Number(session.jobId), String(session.field), answer, env);
   if (!result.ok) return ctx.reply(`⚠️ ${result.message}\nأرسل الإجابة مجدداً أو اكتب /cancel للإلغاء.`, { parse_mode: 'HTML' });
 
   ctx.userData.cm_proposal_edit = { jobId: Number(session.jobId), field: null };
-  const screen = await buildProposalEditMenu(ctx.db, Number(session.jobId));
+  const screen = await buildProposalEditMenu(ctx.db, Number(session.jobId), env);
   return ctx.reply(`✅ تم حفظ التعديل.\n🧭 المسار الحالي: <code>${result.pathDisplay || 'تم تحديث البيانات'}</code>\n\n${screen.text}`, {
     reply_markup: screen.reply_markup,
     parse_mode: 'HTML',
@@ -600,7 +667,8 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
 
   if (data.startsWith('cm_app_caption:')) {
     const jobId = Number(data.split(':')[1]);
-    const row = await get(db, 'SELECT caption FROM ingestion_jobs WHERE id = ?', [jobId]);
+    const collegeId = String(env?.COLLEGE_ID || 'default');
+    const row = await get(db, 'SELECT caption FROM ingestion_jobs WHERE id = ? AND college_id = ?', [jobId, collegeId]);
     const sourceText = String(row?.[0] || '').trim();
     await ctx.answer();
     if (!sourceText) return ctx.reply('ℹ️ لا يوجد نص أو وصف أصلي محفوظ لهذا الملف.');
@@ -623,7 +691,7 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
   if (data.startsWith('cm_app_edit:')) {
     const jobId = Number(data.split(':')[1]);
     ctx.userData.cm_proposal_edit = { jobId, field: null };
-    const screen = await buildProposalEditMenu(db, jobId);
+    const screen = await buildProposalEditMenu(db, jobId, env);
     await ctx.answer();
     return ctx.editMessageText(screen.text, { reply_markup: screen.reply_markup, parse_mode: 'HTML' });
   }
@@ -670,27 +738,28 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
       await ctx.answer();
       return ctx.editMessageText('⚠️ اختيار غير صالح.');
     }
-    const row = await loadProposalEditDraft(db, jobId);
+    const row = await loadProposalEditDraft(db, jobId, env);
     if (!row) {
       await ctx.answer();
       return ctx.editMessageText('⚠️ الطلب غير موجود.');
     }
     const meta = (() => { try { return JSON.parse(row[3] || '{}'); } catch { return {}; } })();
     meta.teachingMode = mode;
-    const segments = parseProposalSegments(row[6]);
-    const modeIndex = segments.findIndex((segment) => ['theory', 'practical'].includes(String(segment.nodeType || '').toLowerCase()));
-    const modeSegment = { name: mode === 'practical' ? 'العملي' : 'النظري', nodeType: mode };
-    if (modeIndex >= 0) segments[modeIndex] = modeSegment;
-    else {
-      const subjectIndex = segments.findIndex((segment) => String(segment.nodeType || '').toLowerCase() === 'subject');
-      segments.splice(subjectIndex >= 0 ? subjectIndex + 1 : 0, 0, modeSegment);
-    }
-    const reconciledSegments = await reconcileProposalSegments(db, Number(row[5] || 0), meta, String(row[2] || 'doc'), segments);
-    segments.splice(0, segments.length, ...reconciledSegments);
-    const pathDisplay = await buildProposalPathDisplay(db, Number(row[5] || 0), segments);
+    const resolved = await resolveProposalDraftAgainstLiveTree(db, {
+      meta,
+      detectedType: String(row[2] || 'doc'),
+      currentParentId: Number(row[5] || 0),
+      existingSegments: parseProposalSegments(row[6]),
+    });
     await run(db, 'UPDATE ingestion_jobs SET extracted_metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [JSON.stringify(meta), jobId]);
-    if (Number(row[4] || 0)) await run(db, 'UPDATE structure_proposals SET proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ? WHERE id = ?', [JSON.stringify(segments), pathDisplay, JSON.stringify(meta), Number(row[4])]);
-    const screen = await buildProposalEditMenu(db, jobId);
+    if (Number(row[4] || 0)) {
+      await run(
+        db,
+        'UPDATE structure_proposals SET closest_parent_id = ?, proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ?, reason = COALESCE(?, reason) WHERE id = ?',
+        [resolved.parentId, JSON.stringify(resolved.segments), resolved.pathDisplay, JSON.stringify(meta), resolved.reason || null, Number(row[4])],
+      );
+    }
+    const screen = await buildProposalEditMenu(db, jobId, env);
     await ctx.answer();
     return ctx.editMessageText(screen.text, { reply_markup: screen.reply_markup, parse_mode: 'HTML' });
   }
@@ -717,7 +786,7 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
       photo: { name: 'صور وفلاشات', nodeType: 'photo' },
       doc: { name: 'ملفات', nodeType: 'general' },
     };
-    const row = await loadProposalEditDraft(db, jobId);
+    const row = await loadProposalEditDraft(db, jobId, env);
     if (!row) {
       await ctx.answer();
       return ctx.editMessageText('⚠️ الطلب غير موجود.');
@@ -725,18 +794,23 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     const meta = (() => { try { return JSON.parse(row[3] || '{}'); } catch { return {}; } })();
     meta.section = typeNames[type]?.name || 'ملفات';
     meta.sectionNodeType = typeNames[type]?.nodeType || 'general';
-    const segments = parseProposalSegments(row[6]);
-    const section = segments.find((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general','summaries','mcq','books','slides','transcripts','links'].includes(String(segment.nodeType || '').toLowerCase()));
-    const sectionNodeType = typeNames[type]?.nodeType || 'general';
-    if (section) { section.name = meta.section; section.nodeType = sectionNodeType; }
-    else segments.push({ name: meta.section, nodeType: sectionNodeType });
-    const reconciledSegments = await reconcileProposalSegments(db, Number(row[5] || 0), meta, type, segments);
-    segments.splice(0, segments.length, ...reconciledSegments);
-    const pathDisplay = await buildProposalPathDisplay(db, Number(row[5] || 0), segments);
+    meta.sectionExplicit = true;
+    const resolved = await resolveProposalDraftAgainstLiveTree(db, {
+      meta,
+      detectedType: type,
+      currentParentId: Number(row[5] || 0),
+      existingSegments: parseProposalSegments(row[6]),
+    });
     await run(db, 'UPDATE ingestion_jobs SET detected_type = ?, extracted_metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [type, JSON.stringify(meta), jobId]);
-    if (Number(row[4] || 0)) await run(db, 'UPDATE structure_proposals SET proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ? WHERE id = ?', [JSON.stringify(segments), pathDisplay, JSON.stringify(meta), Number(row[4])]);
+    if (Number(row[4] || 0)) {
+      await run(
+        db,
+        'UPDATE structure_proposals SET closest_parent_id = ?, proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ?, reason = COALESCE(?, reason) WHERE id = ?',
+        [resolved.parentId, JSON.stringify(resolved.segments), resolved.pathDisplay, JSON.stringify(meta), resolved.reason || null, Number(row[4])],
+      );
+    }
     ctx.userData.cm_proposal_edit = { jobId, field: null };
-    const screen = await buildProposalEditMenu(db, jobId);
+    const screen = await buildProposalEditMenu(db, jobId, env);
     await ctx.answer();
     return ctx.editMessageText(screen.text, { reply_markup: screen.reply_markup, parse_mode: 'HTML' });
   }

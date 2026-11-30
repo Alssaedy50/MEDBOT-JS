@@ -18,6 +18,8 @@ import {
 import { resolveWorkerArchiveChannelAsync } from '../telegram/workerAdmin.js';
 import { ensureContentManagerSchema, isStrictPlatformOwner } from './schema.js';
 import { normalizeChatIdentifier } from './pipeline.js';
+import { loadAuthoritativeFolderTree } from './classifier.js';
+import { resolveAcademicHierarchyFromTree } from './taxonomy.js';
 
 const kb = (rows) => ({ inline_keyboard: rows });
 const btn = (text, callback_data) => ({ text, callback_data });
@@ -296,14 +298,15 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
   if (!(await isStrictPlatformOwner(db, user?.id, env))) {
     return buildUnauthorizedContentManagerNotice();
   }
+  const collegeId = String(env?.COLLEGE_ID || 'default');
   const row = await get(
     db,
-`SELECT j.id, j.batch_id, j.original_filename, j.detected_type, j.clean_title, j.caption, j.extracted_metadata,
+    `SELECT j.id, j.batch_id, j.original_filename, j.detected_type, j.clean_title, j.caption, j.extracted_metadata,
             p.proposed_path_display, p.reason
      FROM ingestion_jobs j
      LEFT JOIN structure_proposals p ON p.job_id = j.id
-     WHERE j.id = ? LIMIT 1`,
-    [Number(jobId)],
+     WHERE j.id = ? AND j.college_id = ? LIMIT 1`,
+    [Number(jobId), collegeId],
   );
   if (!row) {
     return {
@@ -314,11 +317,26 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
   const [id, , origName, dtype, cleanTitle, caption, rawMeta, propPath, reason] = row;
   let meta = {};
   try { meta = rawMeta ? JSON.parse(rawMeta) : {}; } catch { meta = {}; }
-  const canCreate = Boolean(
+
+  const tree = await loadAuthoritativeFolderTree(db);
+  const liveResolution = resolveAcademicHierarchyFromTree(tree, meta, { detectedType: dtype || 'doc' });
+  const isExactExisting = liveResolution.status === 'exact_match' && Boolean(liveResolution.matchedNode);
+  const isAmbiguous = liveResolution.status === 'ambiguous';
+
+  const canCreate = !isExactExisting && !isAmbiguous && Boolean(
     meta.level && meta.term && meta.subject &&
     ['theory', 'practical'].includes(String(meta.teachingMode || '').toLowerCase()) &&
     (meta.instructorName || meta.contentProviderName) && meta.section
   );
+  const livePathDisplay = isExactExisting
+    ? liveResolution.matchedNode.fullPath
+    : liveResolution.missingSegments?.length
+      ? [
+          ...(liveResolution.closestParentNode?.chain?.map((c) => c.name) || []),
+          ...liveResolution.missingSegments.map((s) => s.name),
+        ].join(' / ')
+      : propPath;
+
   const text = [
     `🔔 <b>تفاصيل طلب الموافقة (#${id})</b>`,
     '━━━━━━━━━━━━━━━━━━',
@@ -332,8 +350,8 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
     `👨‍🏫 <b>المقدم:</b> ${esc(meta.instructorName || meta.contentProviderName || 'غير محدد')}`,
     `📂 <b>فئة المحتوى:</b> ${esc(meta.section || 'غير محددة')}`,
     caption ? '📝 <b>الوصف الكامل:</b> أُرسل النص الأصلي كاملاً في رسالة مستقلة مرتبطة بهذا الطلب.' : '',
-    `🧭 <b>المسار المقترح:</b> <code>${esc(propPath)}</code>`,
-    `⚠️ <b>السبب:</b> ${esc(reason)}`,
+    `${isExactExisting ? '✅ <b>القسم المطابق الموجود:</b>' : '🧭 <b>المسار المقترح:</b>'} <code>${esc(livePathDisplay)}</code>`,
+    `⚠️ <b>السبب:</b> ${esc(isExactExisting ? liveResolution.reason : isAmbiguous ? liveResolution.reason : reason)}`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -341,6 +359,9 @@ export async function buildApprovalJobDetailScreen(db, user, jobId, env = {}) {
   return {
     text,
     reply_markup: kb([
+      ...(isExactExisting ? [
+        [btn('✅ القسم موجود بالفعل — إدراج هنا الآن', `cm_app_route:${id}:${liveResolution.matchedNode.id}`)],
+      ] : []),
       ...(canCreate ? [
         [btn('✅ اعتماد إنشاء المسار وإدراج الملف', `cm_app_create:${id}`)],
         [btn('📦 اعتماد المسار وإدراج كل ملفات الدفعة', `cm_app_batch_create:${id}`)],

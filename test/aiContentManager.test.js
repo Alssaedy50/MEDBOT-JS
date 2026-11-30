@@ -1533,5 +1533,482 @@ test('15. Duplicate prevention on manual/interactive uploads and zero duplicate 
   assertNoDuplicateButtons('buildChannelsConfigScreen', await buildChannelsConfigScreen(db, { id: 1001 }, env));
 });
 
+test('16. Existing structure reuse: Arabic & English manual general folders (Second Year / Term 1 / Anatomy / Theory / Dr) are reused without duplication', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  // Manually created English tree with `node_type = 'general'` (simulating existing pre-audit hierarchy)
+  const y2 = await addFolder(db, 0, 'Second Year', 'general');
+  const t1 = await addFolder(db, y2, 'Term 1', 'general');
+  const t2 = await addFolder(db, y2, 'Term 2', 'general');
+  const subj = await addFolder(db, t1, 'Anatomy', 'general');
+  const th = await addFolder(db, subj, 'Theory', 'general');
+  await addFolder(db, subj, 'Practical', 'general');
+  const doc = await addFolder(db, th, 'Dr. Aref Abdulmughni', 'general');
+  const lec = await addFolder(db, doc, 'Lectures', 'general');
+
+  // Incoming Arabic caption referencing Year 2 -> Term 1 -> Anatomy -> Theory -> Dr Aref -> Lectures
+  const res = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 201,
+      chat: { id: -100111222333, type: 'channel', title: 'Input' },
+      document: {
+        file_id: 'f_y2_anat_en_reuse',
+        file_unique_id: 'u_y2_anat_en_reuse',
+        file_name: 'Thorax_Anatomy_Lec_1.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'السنة الثانية الفصل الأول مادة التشريح النظري د. Aref Abdulmughni محاضرات',
+    },
+  });
+
+  assert.equal(res.status, 'inserted', 'Must auto-insert into existing English general hierarchy instead of proposing Year 2 recreation');
+  assert.equal(res.folderId, lec);
+
+  // Also test schema.js & workerAdmin.js sibling deduplication when Arabic "السنة الثانية" is created next to existing "Second Year"
+  await run(db, 'INSERT INTO admins(telegram_id, role, username) VALUES (?, ?, ?)', [1001, 'owner', 'owner']);
+  const { createWorkerFolder } = await import('../src/telegram/workerAdmin.js');
+  const manualDup = await createWorkerFolder(db, { id: 1001 }, 0, 'السنة الثانية', 'year');
+  assert.equal(manualDup.ok, true);
+  assert.equal(manualDup.folderId, y2, 'createWorkerFolder must reuse bilingual equivalent Second Year folder');
+
+  const chainReuse = await ownerCreateAcademicHierarchyChain(db, env, {
+    ownerId: 1001,
+    parentFolderId: 0,
+    segments: [
+      { name: 'السنة الثانية', nodeType: 'year' },
+      { name: 'الفصل الأول', nodeType: 'term' },
+      { name: 'التشريح (Anatomy)', nodeType: 'subject' },
+      { name: 'النظري', nodeType: 'theory' },
+      { name: 'د. عارف', nodeType: 'doctor' },
+      { name: 'ملخصات', nodeType: 'summaries' },
+    ],
+  });
+  const rootFolders = await all(db, 'SELECT id, name FROM folders WHERE COALESCE(parent_id, 0) = 0');
+  assert.equal(rootFolders.length, 1, 'Must NEVER create a second root Year folder for Second Year');
+  assert.equal(rootFolders[0][0], y2);
+  assert.ok(t2 > 0 && chainReuse.leafFolderId > 0);
+});
+
+test('17. Partial match anchoring & stale proposal live DB refresh: never proposes recreating Year 2 and is idempotent on double approve', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
+  const t1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  await addFolder(db, y2, 'الفصل الثاني', 'term');
+  const anat = await addFolder(db, t1, 'التشريح (Anatomy)', 'subject');
+  const th = await addFolder(db, anat, 'النظري', 'theory');
+  await addFolder(db, anat, 'العملي', 'practical');
+  const doc = await addFolder(db, th, 'د. عارف عبد المغني', 'doctor');
+
+  // Missing only the final leaf category `تسجيلات صوتية` under existing `د. عارف عبد المغني`
+  const ing = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 301,
+      chat: { id: -100111222333, type: 'channel', title: 'Input' },
+      audio: {
+        file_id: 'f_audio_partial_y2',
+        file_unique_id: 'u_audio_partial_y2',
+        file_name: 'Lecture_3_Heart.mp3',
+        mime_type: 'audio/mpeg',
+      },
+      caption: 'السنة الثانية الفصل الأول مادة التشريح النظري د. عارف عبد المغني تسجيلات صوتية',
+    },
+  });
+
+  assert.equal(ing.status, 'pending_approval');
+  const propRow = await get(
+    db,
+    'SELECT closest_parent_id, proposed_path_json, proposed_path_display FROM structure_proposals WHERE id = ?',
+    [ing.proposalId],
+  );
+  assert.equal(Number(propRow[0]), doc, 'closest_parent_id must anchor at deepest existing parent (doctor)');
+  const segs = JSON.parse(propRow[1]);
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].nodeType, 'audio');
+  assert.ok(!segs.some((s) => s.nodeType === 'year' || s.nodeType === 'term' || s.nodeType === 'subject'));
+
+  // Simulate another batch/owner creating `تسجيلات صوتية` BEFORE clicking details or approving the stale proposal
+  const existingAudio = await addFolder(db, doc, 'تسجيلات صوتية', 'audio');
+
+  const { buildApprovalJobDetailScreen } = await import('../src/contentManager/index.js');
+  const detail = await buildApprovalJobDetailScreen(db, { id: 1001 }, ing.jobId, env);
+  const detailCbs = detail.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(detailCbs.includes(`cm_app_route:${ing.jobId}:${existingAudio}`), 'Detail view must detect newly existing folder and offer direct routing');
+  assert.ok(!detailCbs.includes(`cm_app_create:${ing.jobId}`), 'Must not offer folder creation when live destination already exists');
+
+  // Executing approve_create on stale proposal reuses existing folder instead of creating a duplicate
+  const app1 = await executeOwnerApprovalDecision(db, bot, env, {
+    ownerId: 1001,
+    jobId: ing.jobId,
+    action: 'approve_create',
+  });
+  assert.equal(app1.ok, true);
+  assert.equal(app1.folderId, existingAudio);
+  const docChildren = await all(db, 'SELECT id FROM folders WHERE parent_id = ?', [doc]);
+  assert.equal(docChildren.length, 1, 'Must NOT duplicate audio folder under doctor');
+
+  // Second approve_create is strictly idempotent and must NOT re-insert content
+  const app2 = await executeOwnerApprovalDecision(db, bot, env, {
+    ownerId: 1001,
+    jobId: ing.jobId,
+    action: 'approve_create',
+  });
+  assert.equal(app2.alreadyProcessed, true);
+  assert.equal((await getFiles(db, existingAudio)).length, 1);
+});
+
+test('18. Parent-scoped disambiguation: identical subject/doctor across Year 1 vs Year 2 and Theory vs Practical never misfile', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  // Year 1 branch
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const y1t1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const y1Anat = await addFolder(db, y1t1, 'التشريح (Anatomy)', 'subject');
+  const y1Th = await addFolder(db, y1Anat, 'النظري', 'theory');
+  const y1Doc = await addFolder(db, y1Th, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, y1Doc, 'محاضرات', 'document');
+
+  // Year 2 branch with identical subject/doctor/category AND both theory & practical
+  const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
+  const y2t1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  const y2Anat = await addFolder(db, y2t1, 'التشريح (Anatomy)', 'subject');
+  const y2Th = await addFolder(db, y2Anat, 'النظري', 'theory');
+  const y2Pr = await addFolder(db, y2Anat, 'العملي', 'practical');
+  const y2DocTh = await addFolder(db, y2Th, 'د. عارف عبد المغني', 'doctor');
+  const y2DocPr = await addFolder(db, y2Pr, 'د. عارف عبد المغني', 'doctor');
+  await addFolder(db, y2DocTh, 'محاضرات', 'document');
+  const y2LecPr = await addFolder(db, y2DocPr, 'محاضرات', 'document');
+
+  const resY2Pr = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 401,
+      chat: { id: -100111222333, type: 'channel', title: 'Input' },
+      document: {
+        file_id: 'f_y2_pr',
+        file_unique_id: 'u_y2_pr',
+        file_name: 'Lab_Dissection_1.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'السنة الثانية الفصل الأول مادة التشريح العملي د. عارف عبد المغني محاضرات',
+    },
+  });
+
+  assert.equal(resY2Pr.status, 'inserted');
+  assert.equal(resY2Pr.folderId, y2LecPr, 'Must route to Year 2 -> Practical -> Dr Aref -> Lectures (never Year 1 or Theory)');
+
+  // Missing Year 3 with same doctor name must NEVER misfile into Year 1 or Year 2!
+  const resY3 = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 402,
+      chat: { id: -100111222333, type: 'channel', title: 'Input' },
+      document: {
+        file_id: 'f_y3_missing',
+        file_unique_id: 'u_y3_missing',
+        file_name: 'Y3_Anatomy.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'السنة الثالثة الفصل الأول مادة التشريح النظري د. عارف عبد المغني محاضرات',
+    },
+  });
+  assert.equal(resY3.status, 'pending_approval', 'Year 3 does not exist so it must NOT cross-parent into Year 1 or Year 2');
+});
+
+test('19. Longitudinal subjects directly under Term (without a Block) auto-insert and create cleanly on approval', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
+  const t2 = await addFolder(db, y2, 'الفصل الثاني', 'term');
+  const pharm = await addFolder(db, t2, 'علم الأدوية (Pharmacology)', 'subject'); // directly under Term!
+  const th = await addFolder(db, pharm, 'النظري', 'theory');
+  const doc = await addFolder(db, th, 'د. سالم الحمادي', 'doctor');
+  const lec = await addFolder(db, doc, 'محاضرات', 'document');
+
+  const res = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 501,
+      chat: { id: -100111222333, type: 'channel', title: 'Input' },
+      document: {
+        file_id: 'f_long_pharm',
+        file_unique_id: 'u_long_pharm',
+        file_name: 'ANS_Pharmacology_1.pdf',
+        mime_type: 'application/pdf',
+      },
+      caption: 'السنة الثانية الفصل الثاني علم الأدوية النظري د. سالم الحمادي محاضرات',
+    },
+  });
+  assert.equal(res.status, 'inserted');
+  assert.equal(res.folderId, lec);
+});
+
+test('20. Ambiguity protection & Arabic word-boundary precision: refuses guessing on partial doctor, dual-block subject, or "العملية"', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const t1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const anat = await addFolder(db, t1, 'التشريح (Anatomy)', 'subject');
+  const th = await addFolder(db, anat, 'النظري', 'theory');
+  const pr = await addFolder(db, anat, 'العملي', 'practical');
+
+  // Two distinct doctors sharing first name `د. أحمد` under Theory
+  const doc1 = await addFolder(db, th, 'د. أحمد الحكيمي', 'doctor');
+  const doc2 = await addFolder(db, th, 'د. أحمد السالم', 'doctor');
+  await addFolder(db, doc1, 'محاضرات', 'document');
+  await addFolder(db, doc2, 'محاضرات', 'document');
+  await addFolder(db, await addFolder(db, pr, 'د. أحمد الحكيمي', 'doctor'), 'محاضرات', 'document');
+
+  // 1. Partial first-name match `د. أحمد` matches BOTH doctors -> MUST pause as pending_approval
+  const partialDocRes = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 601,
+      chat: { id: -100111222333, type: 'channel', title: 'Input' },
+      document: { file_id: 'f_amb_doc', file_unique_id: 'u_amb_doc', file_name: 'Lec_1.pdf', mime_type: 'application/pdf' },
+      caption: 'السنة الأولى الفصل الأول التشريح النظري د. أحمد محاضرات',
+    },
+  });
+  assert.equal(partialDocRes.status, 'pending_approval', 'Ambiguous partial doctor name must NOT guess and auto-insert');
+
+  // 2. Sentence containing "العملية التعليمية" (noun "process", NOT practical mode!) with mode omitted -> MUST NOT assume practical!
+  const processWordRes = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 602,
+      chat: { id: -100111222333, type: 'channel', title: 'Input' },
+      document: { file_id: 'f_process_word', file_unique_id: 'u_process_word', file_name: 'Lec_2.pdf', mime_type: 'application/pdf' },
+      caption: 'السنة الأولى الفصل الأول التشريح شرح العملية التعليمية د. أحمد الحكيمي محاضرات',
+    },
+  });
+  assert.equal(processWordRes.status, 'pending_approval', '"العملية" must NOT be mistaken for "العملي" practical mode');
+});
+
+test('21. Owner interactive edits & mode setter re-anchor against live DB hierarchy without duplicating existing ancestors', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  // Year 1 also has Physiology + Dr Nabil -> initial message without Year or Mode is genuinely ambiguous
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const y1t1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const y1Phys = await addFolder(db, y1t1, 'علم وظائف الأعضاء (Physiology)', 'subject');
+  const y1Th = await addFolder(db, y1Phys, 'النظري', 'theory');
+  await addFolder(db, await addFolder(db, y1Th, 'د. نبيل شرف', 'doctor'), 'محاضرات', 'document');
+
+  const y2 = await addFolder(db, 0, 'السنة الثانية', 'year');
+  const t1 = await addFolder(db, y2, 'الفصل الأول', 'term');
+  const phys = await addFolder(db, t1, 'علم وظائف الأعضاء (Physiology)', 'subject');
+  const th = await addFolder(db, phys, 'النظري', 'theory');
+  const pr = await addFolder(db, phys, 'العملي', 'practical');
+  const doc = await addFolder(db, th, 'د. نبيل شرف', 'doctor');
+  const docPr = await addFolder(db, pr, 'د. نبيل شرف', 'doctor');
+  const lec = await addFolder(db, doc, 'محاضرات', 'document');
+  await addFolder(db, docPr, 'محاضرات', 'document');
+
+  // Ingestion starts without Year/Mode so multiple leaves match -> pauses in pending_approval
+  const ing = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 701,
+      chat: { id: -100111222333, type: 'channel', title: 'Input' },
+      document: { file_id: 'f_edit_live', file_unique_id: 'u_edit_live', file_name: 'Cardio_Physio_1.pdf', mime_type: 'application/pdf' },
+      caption: 'الفصل الأول علم وظائف الأعضاء د. نبيل شرف محاضرات',
+    },
+  });
+  assert.equal(ing.status, 'pending_approval');
+
+  const { handleContentManagerCallback, handleContentManagerOwnerMessage } = await import('../src/contentManager/index.js');
+  const sessionData = {};
+  const replies = [];
+  const makeCtx = (overrides = {}) => ({
+    db,
+    from: { id: 1001 },
+    chatId: 1001,
+    userData: sessionData,
+    message: { chat: { id: 1001, type: 'private' } },
+    answer: async () => {},
+    reply: async (text, opts = {}) => { replies.push({ text, opts }); return { message_id: 90 }; },
+    editMessageText: async (text, opts = {}) => { replies.push({ text, opts }); return { message_id: 90 }; },
+    ...overrides,
+  });
+
+  // Owner opens edit for `level` and replies "Second Year" (English equivalent of existing "السنة الثانية")
+  await handleContentManagerCallback(makeCtx({ data: `cm_app_edit_field:${ing.jobId}:level` }), bot, env);
+  await handleContentManagerOwnerMessage(makeCtx({ text: 'Second Year' }), bot, env);
+
+  const propAfterLevel = await get(db, 'SELECT closest_parent_id, proposed_path_json FROM structure_proposals WHERE job_id = ?', [ing.jobId]);
+  assert.equal(Number(propAfterLevel[0]), phys, 'Editing level to Second Year must narrow & anchor at Year 2 Physiology (not Year 1 or root 0) while Mode is still unpicked');
+
+  // Owner selects teaching mode `theory` -> resolves through النظري -> د. نبيل شرف -> محاضرات (`lec`)!
+  await handleContentManagerCallback(makeCtx({ data: `cm_app_set_mode:${ing.jobId}:theory` }), bot, env);
+  const lastReplyCbs = replies[replies.length - 1].opts.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(lastReplyCbs.includes(`cm_app_route:${ing.jobId}:${lec}`), 'After completing fields that match existing DB leaf, edit menu must offer direct routing');
+  assert.ok(!lastReplyCbs.includes(`cm_app_create:${ing.jobId}`), 'Must NOT offer creating a new folder chain when exact DB leaf matches');
+  assert.ok(doc > 0);
+});
+
+test('22. Diverse Telegram inputs (forward_origin.sender_chat, animation, video, powerpoint, link, text) ingest & dedupe reliably', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const env = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001' };
+  const bot = createFakeBot();
+
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const t1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const histo = await addFolder(db, t1, 'علم الأنسجة (Histology)', 'subject');
+  const th = await addFolder(db, histo, 'النظري', 'theory');
+  const doc = await addFolder(db, th, 'د. سعاد علي', 'doctor');
+  const lecFolder = await addFolder(db, doc, 'محاضرات', 'document');
+  const vidFolder = await addFolder(db, doc, 'فيديوهات', 'video');
+  const linkFolder = await addFolder(db, doc, 'روابط ومصادر إلكترونية', 'links');
+
+  const commonPrefix = 'السنة الأولى الفصل الأول هستولوجي النظري د. سعاد علي';
+
+  const rAnim = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 801,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      forward_origin: { type: 'channel', sender_chat: { id: -100901, type: 'channel', title: `${commonPrefix} فيديوهات` } },
+      animation: { file_id: 'anim_1', file_unique_id: 'u_anim_1', file_name: 'Cell_Mitosis.mp4', mime_type: 'video/mp4' },
+    },
+  });
+  assert.equal(rAnim.status, 'inserted');
+  assert.equal(rAnim.folderId, vidFolder);
+
+  const rPptx = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 802,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      document: { file_id: 'pptx_1', file_unique_id: 'u_pptx_1', file_name: 'Epithelium.pptx', mime_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' },
+      caption: `${commonPrefix} محاضرات`,
+    },
+  });
+  assert.equal(rPptx.status, 'inserted');
+  assert.equal(rPptx.folderId, lecFolder);
+
+  const rLink = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 803,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      text: `${commonPrefix} روابط https://med.example.edu/histo-atlas`,
+    },
+  });
+  assert.equal(rLink.status, 'inserted');
+  assert.equal(rLink.folderId, linkFolder);
+
+  // Captionless re-upload with exact same file_unique_id MUST dedupe reliably!
+  const rDupAnim = await ingestTelegramAcademicMessage({
+    db,
+    bot,
+    env,
+    message: {
+      message_id: 804,
+      chat: { id: 1001, type: 'private' },
+      from: { id: 1001 },
+      animation: { file_id: 'anim_1_new_ref', file_unique_id: 'u_anim_1', file_name: 'Cell_Mitosis.mp4', mime_type: 'video/mp4' },
+    },
+  });
+  assert.equal(rDupAnim.status, 'duplicate');
+  assert.equal(rDupAnim.reason, 'duplicate_file_unique_id');
+});
+
+test('23. College isolation preserves multi-college boundaries in batch contexts, duplicates, approvals, and retries', async () => {
+  const db = createSqliteD1();
+  await ensureContentManagerSchema(db);
+  const bot = createFakeBot();
+
+  const envA = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001', COLLEGE_ID: 'college_a' };
+  const envB = { DB: db, ADMIN_ID: '1001', PLATFORM_OWNER_ID: '1001', COLLEGE_ID: 'college_b' };
+
+  const y1 = await addFolder(db, 0, 'السنة الأولى', 'year');
+  const t1 = await addFolder(db, y1, 'الفصل الأول', 'term');
+  const subj = await addFolder(db, t1, 'الكيمياء الحيوية (Biochemistry)', 'subject');
+  const th = await addFolder(db, subj, 'النظري', 'theory');
+  const doc = await addFolder(db, th, 'د. فهد مصلح', 'doctor');
+  await addFolder(db, doc, 'محاضرات', 'document');
+
+  const msgSameFile = {
+    message_id: 901,
+    chat: { id: 1001, type: 'private' },
+    from: { id: 1001 },
+    document: { file_id: 'shared_fid', file_unique_id: 'shared_uid', file_name: 'Bio_1.pdf', mime_type: 'application/pdf' },
+    caption: 'السنة الأولى الفصل الأول كيمياء حيوية النظري د. فهد مصلح محاضرات',
+  };
+
+  const insA = await ingestTelegramAcademicMessage({ db, bot, env: envA, message: msgSameFile });
+  assert.equal(insA.status, 'inserted');
+
+  // Pending job in college_a must NOT be approvable or retryable under college_b
+  const failJobRes = await run(
+    db,
+    `INSERT INTO ingestion_jobs (college_id, batch_id, sequence_no, source_chat_id, file_id, content_hash, original_filename, detected_type, status)
+     VALUES ('college_a', 'b_a', 1, '1001', 'f_fail_a', 'h_fail_a', 'missing.pdf', 'pdf', 'failed')`,
+  );
+  const failJobId = Number(failJobRes.lastInsertRowid);
+  const retryB = await retryFailedIngestionJobs(db, bot, envB, { ownerId: 1001 });
+  assert.equal(retryB.retried, 0, 'college_b must not retry college_a failed jobs');
+
+  const propJobRes = await run(
+    db,
+    `INSERT INTO ingestion_jobs (college_id, batch_id, sequence_no, source_chat_id, file_id, content_hash, original_filename, detected_type, status)
+     VALUES ('college_a', 'b_a2', 2, '1001', 'f_prop_a', 'h_prop_a', 'p.pdf', 'pdf', 'pending_approval')`,
+  );
+  const crossApprove = await executeOwnerApprovalDecision(db, bot, envB, {
+    ownerId: 1001,
+    jobId: Number(propJobRes.lastInsertRowid),
+    action: 'reject',
+  });
+  assert.equal(crossApprove.ok, false, 'college_b must not mutate college_a approval jobs');
+  assert.ok(failJobId > 0);
+});
+
+
 
 
