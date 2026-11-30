@@ -891,7 +891,7 @@ function extractInstructorName(text) {
   const explicit = source.match(/(?:دكتور\s*المادة|دكتور\s*الماده|اسم\s*الدكتور|اسم\s*الدكتورة|الدكتور\s*المسؤول|المحاضر|المحاضرة|مدرس\s*المادة|مدرس\s*الماده|lecturer|instructor)\s*[:：-]\s*([^\r\n]+)/iu);
   if (explicit?.[1]) {
     const candidate = explicit[1]
-      .split(/\s+(?=(?:نوع\s*المحتوى|اسم\s*المادة|رقم\s*المحاضرة|المسار|path|محاضرات|فيديوهات|تسجيلات|تفريغات|ملخصات|سلايدات|بنوك\s*أسئلة|lecture|lectures|videos|recordings|transcripts|slides|mcq|quiz|exam)\b)/iu)[0]
+      .split(/\s+(?=(?:نوع\s*المحتوى|اسم\s*المادة|رقم\s*المحاضرة|المسار|path|محاضرات|فيديوهات|تسجيلات|تفريغات|ملخصات|سلايدات|بنوك\s*أسئلة|lecture|lectures|videos|recordings|transcripts|slides|mcq|quiz|exam)(?=\s|$))/iu)[0]
       .trim();
     const normalized = normalizeInstructorName(candidate);
     if (normalized) return normalized;
