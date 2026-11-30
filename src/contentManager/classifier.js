@@ -758,7 +758,8 @@ async function classifyWithAiProviders(
     }
   }
 
-  pool = pool.slice(0, 8);
+  // Keep classification responsive: try at most two ranked providers per pass.
+  pool = pool.slice(0, 2);
   if (!pool.length) return null;
 
   for (const item of pool) {
@@ -845,7 +846,7 @@ async function classifyWithAiProviders(
           systemPrompt,
           fetchImpl: fetch,
           env: effectiveEnv,
-          timeoutMs: 30000,
+          timeoutMs: 12000,
           temperature: 0.1,
           inlineMedia: item.provider === 'google_gemini' ? effectiveInlineMedia : null,
         });
@@ -897,7 +898,7 @@ async function classifyWithAiProviders(
     }
     const fresh = rankAndDedupeProviderPool(freshRaw);
     if (fresh.length) {
-      return tryPool(fresh.slice(0, 5));
+      return tryPool(fresh.slice(0, 1));
     }
   }
   return null;
