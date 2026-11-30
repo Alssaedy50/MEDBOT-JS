@@ -277,6 +277,7 @@ async function buildProposalEditMenu(db, jobId) {
     `📅 الترم: <b>${escapeContentManagerHtml(meta.term || 'غير محدد')}</b>`,
     `🗂 النوع: <code>${escapeContentManagerHtml(row[2] || 'غير محدد')}</code>`,
     `📚 المادة: <b>${escapeContentManagerHtml(meta.subject || 'غير محددة')}</b>`,
+    `🧩 البلوك: <b>${escapeContentManagerHtml(meta.block || 'مادة طولية / لا يوجد بلوك')}</b>`,
     `👨‍🏫 الدكتور: <b>${escapeContentManagerHtml(meta.instructorName || 'غير محدد')}</b>`,
     `🧑‍🏫 مقدم الشروحات/المصدر: <b>${escapeContentManagerHtml(meta.contentProviderName || 'غير محدد')}</b>`,
     `📖 المسار: <b>${meta.teachingMode === 'practical' ? 'العملي' : meta.teachingMode === 'theory' ? 'النظري' : 'غير محدد'}</b>`,
@@ -289,6 +290,7 @@ async function buildProposalEditMenu(db, jobId) {
     [{ text: '✏️ المستوى الدراسي', callback_data: `cm_app_edit_field:${jobId}:level` }],
     [{ text: '✏️ الترم', callback_data: `cm_app_edit_field:${jobId}:term` }],
     [{ text: '✏️ اسم المادة', callback_data: `cm_app_edit_field:${jobId}:subject` }],
+    [{ text: '✏️ البلوك (اختياري)', callback_data: `cm_app_edit_field:${jobId}:block` }],
     [{ text: '✏️ اسم الدكتور', callback_data: `cm_app_edit_field:${jobId}:instructor` }],
     [{ text: '✏️ مقدم الشروحات/المصدر', callback_data: `cm_app_edit_field:${jobId}:presenter` }],
     [{ text: '📖 تحديد نظري/عملي', callback_data: `cm_app_mode_menu:${jobId}` }],
@@ -410,6 +412,8 @@ async function saveProposalEdit(db, jobId, field, value) {
 
   if (field === 'level') {
     meta.level = cleanValue;
+  } else if (field === 'block') {
+    meta.block = cleanValue;
   } else if (field === 'term') {
     const normalizedTerm = /(?:الثاني|second|2)/i.test(cleanValue) ? 'الفصل الثاني' : /(?:الأول|اول|first|1)/i.test(cleanValue) ? 'الفصل الأول' : cleanValue;
     meta.term = normalizedTerm;
@@ -605,6 +609,7 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     const prompts = {
       level: 'أرسل المستوى الدراسي (مثال: السنة الثانية).',
       term: 'أرسل الترم (الفصل الأول أو الفصل الثاني).',
+      block: 'أرسل اسم البلوك (مثال: CVS BLOCK). إذا كانت المادة طولية ولا تتبع بلوكاً، لا تختَر هذا الحقل.',
       subject: 'أرسل اسم المادة الصحيح (مثال: Anatomy).',
       instructor: 'أرسل اسم الدكتور فقط (مثال: عارف عبد المغني). سيُحفظ بالصيغة الموحدة: د. عارف عبد المغني.',
       presenter: 'أرسل اسم مقدم الشروحات أو مصدر المحتوى (مثال: اللجنة العلمية دفعة 15). سيُنشأ له مجلد مستقل عن دكتور المادة.',
