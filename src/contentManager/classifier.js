@@ -1213,11 +1213,19 @@ export async function classifyAcademicResource({
   }
 
   const matchedChain = matchedNode?.chain || [];
+  const matchedYearNode = matchedChain.find((node) => String(node.nodeType || '').toLowerCase() === 'year');
+  const matchedTermNode = matchedChain.find((node) => String(node.nodeType || '').toLowerCase() === 'term');
+  const matchedSubjectNode = matchedChain.find((node) => String(node.nodeType || '').toLowerCase() === 'subject');
+  if (!mergedFacets.level && matchedYearNode?.name) mergedFacets.level = matchedYearNode.name;
+  if (!mergedFacets.term && matchedTermNode?.name) mergedFacets.term = matchedTermNode.name;
+  if (!mergedFacets.subject && matchedSubjectNode?.name) mergedFacets.subject = matchedSubjectNode.name;
+  const matchedHasYear = matchedChain.some((node) => String(node.nodeType || '').toLowerCase() === 'year');
+  const matchedHasTerm = matchedChain.some((node) => String(node.nodeType || '').toLowerCase() === 'term');
   const matchedHasSubject = matchedChain.some((node) => String(node.nodeType || '').toLowerCase() === 'subject');
   const matchedHasTeachingMode = matchedChain.some((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasPresenter = matchedChain.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'slides', 'transcripts', 'links', 'general'].includes(String(node.nodeType || '').toLowerCase()));
-  const completeAcademicPath = matchedHasSubject && matchedHasTeachingMode && matchedHasPresenter && matchedHasResourceCategory;
+  const completeAcademicPath = matchedHasYear && matchedHasTerm && matchedHasSubject && matchedHasTeachingMode && matchedHasPresenter && matchedHasResourceCategory;
 
   if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD && completeAcademicPath) {
     return {
@@ -1242,13 +1250,19 @@ export async function classifyAcademicResource({
   const parentNode = closestParentId
     ? tree.nodes.find((node) => Number(node.id) === Number(closestParentId)) || tree.byId.get(closestParentId)
     : null;
+  const parentYearNode = parentNode?.chain?.find((node) => String(node.nodeType || '').toLowerCase() === 'year') || null;
+  const parentTermNode = parentNode?.chain?.find((node) => String(node.nodeType || '').toLowerCase() === 'term') || null;
   const parentSubjectNode = parentNode?.chain?.find((node) => String(node.nodeType || '').toLowerCase() === 'subject') || null;
+  if (!mergedFacets.level && parentYearNode?.name) mergedFacets.level = parentYearNode.name;
+  if (!mergedFacets.term && parentTermNode?.name) mergedFacets.term = parentTermNode.name;
   const parentHasSubject = Boolean(parentSubjectNode);
   if (!mergedFacets.subject && parentSubjectNode?.name) mergedFacets.subject = parentSubjectNode.name;
+  const hasStudyLevelContext = Boolean(mergedFacets.level || parentYearNode);
+  const hasTermContext = Boolean(mergedFacets.term || parentTermNode);
   const hasSubjectContext = Boolean(mergedFacets.subject || parentHasSubject);
   const hasTeachingMode = Boolean(mergedFacets.teachingMode || parentNode?.chain?.some((node) => ['theory', 'practical'].includes(String(node.nodeType || '').toLowerCase())));
   const hasPresenter = Boolean(mergedFacets.instructorName || mergedFacets.contentProviderName || parentNode?.chain?.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase())));
-  const proposedSegments = subjectConflict || !hasSubjectContext || !hasTeachingMode || !hasPresenter
+  const proposedSegments = subjectConflict || !hasStudyLevelContext || !hasTermContext || !hasSubjectContext || !hasTeachingMode || !hasPresenter
     ? []
     : buildProposedHierarchySegments(tree, closestParentId, mergedFacets, aiResult);
   const parentPathSegments = String(parentNode?.fullPath || '')
@@ -1263,8 +1277,12 @@ export async function classifyAcademicResource({
 
   const reason = subjectConflict
     ? `تعارضت المادة المحددة صراحةً (${explicitSubject.canonical}) مع المادة المذكورة في المسار (${pathSubject.canonical}). أُوقف الإدراج والإنشاء التلقائيان حتى يختار المالك القسم الصحيح.`
-    : !hasSubjectContext
-      ? 'لم يتمكن النموذج من تحديد المادة أو الوصول إلى مجلد مادة مؤكد. أدخل اسم المادة أولاً أو اختر وجهة موجودة؛ لن يتم إنشاء مسار تخميني.'
+    : !hasStudyLevelContext
+      ? 'لم يتم تحديد المستوى الدراسي. أدخل اسم المستوى أولاً أو اختر مساراً موجوداً تحت مستوى صحيح.'
+      : !hasTermContext
+        ? 'لم يتم تحديد الترم. اختر الفصل الأول أو الفصل الثاني قبل إنشاء المسار أو إدراج الملف.'
+      : !hasSubjectContext
+        ? 'لم يتمكن النموذج من تحديد المادة أو الوصول إلى مجلد مادة مؤكد. أدخل اسم المادة أولاً أو اختر وجهة موجودة؛ لن يتم إنشاء مسار تخميني.'
       : !hasTeachingMode
         ? 'لم يتم تحديد ما إذا كان المحتوى نظرياً أم عملياً. اختر أحد الفرعين قبل إنشاء المسار أو إدراج الملف.'
       : !hasPresenter
@@ -1288,7 +1306,7 @@ export async function classifyAcademicResource({
     proposedSegments,
     proposedPathDisplay,
     requiresManualRouting: subjectConflict,
-    requiresManualInput: !hasSubjectContext || !hasTeachingMode || !hasPresenter || subjectConflict,
+    requiresManualInput: !hasStudyLevelContext || !hasTermContext || !hasSubjectContext || !hasTeachingMode || !hasPresenter || subjectConflict,
     reason,
   };
 }
