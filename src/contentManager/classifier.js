@@ -1219,6 +1219,10 @@ export async function classifyAcademicResource({
       file: descriptor.originalFilename,
       resolvedFolderId,
       resolvedConfidence,
+      byIdType: tree.byId?.constructor?.name,
+      byIdHas: tree.byId?.has?.(Number(resolvedFolderId)),
+      byIdSize: tree.byId?.size,
+      nodeIds: tree.nodes?.slice(0, 20).map((node) => node.id),
       matchedPath: matchedNode?.fullPath || null,
       chain: matchedChain.map((node) => [node.name, node.nodeType]),
       metadata: {
