@@ -1555,7 +1555,7 @@ export async function executeOwnerApprovalDecision(
     const subject = chain.find((row) => String(row?.[3] || '').toLowerCase() === 'subject');
     const expectedPresenters = [
       meta?.instructorName ? { name: String(meta.instructorName), nodeType: 'doctor' } : null,
-      meta?.contentProviderName ? { name: `مقدم الشروحات - ${String(meta.contentProviderName).replace(/^مقدم\\s*الشروحات\\s*[-:：]?\\s*/i, '').trim()}`, nodeType: 'content_provider' } : null,
+      meta?.contentProviderName ? { name: `مقدم الشروحات - ${String(meta.contentProviderName).replace(/^مقدم\s*الشروحات\s*[-:：]?\s*/i, '').trim()}`, nodeType: 'content_provider' } : null,
     ].filter(Boolean);
     if (!year || !subject || !expectedPresenters.length || !types.has('term')) return false;
 
