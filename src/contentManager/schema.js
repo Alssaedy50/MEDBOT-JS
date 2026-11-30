@@ -278,7 +278,7 @@ export async function ownerCreateAcademicHierarchyChain(
          SELECT f.id, f.parent_id, f.name, f.node_type, fc.depth + 1
          FROM folders f JOIN folder_chain fc ON f.id = fc.parent_id
        )
-       SELECT id, node_type FROM folder_chain ORDER BY depth ASC`,
+       SELECT id, node_type, name FROM folder_chain ORDER BY depth ASC`,
       [currentParentId],
     ).catch(() => []);
     currentYearId = Number(ancestorNodes.find((row) => String(row?.[1] || '').toLowerCase() === 'year')?.[0] || 0) || null;
