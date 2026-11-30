@@ -946,7 +946,9 @@ function normalizeProposedSegment(segment) {
  * Build the proposed missing hierarchy segments starting from `closestParentId`.
  */
 export function buildProposedHierarchySegments(tree, closestParentId, facets, aiResult = null) {
-  const parentNode = closestParentId ? tree.byId.get(Number(closestParentId)) : null;
+  const parentNode = closestParentId
+    ? tree.nodes.find((node) => Number(node.id) === Number(closestParentId)) || tree.byId.get(Number(closestParentId))
+    : null;
   const ancestors = parentNode?.chain || [];
   const existingNames = new Set(ancestors.map((node) => normalizeAcademicToken(node.name)));
   const existingTypes = new Set(ancestors.map((node) => String(node.nodeType || '').toLowerCase()));
@@ -1168,7 +1170,9 @@ export async function classifyAcademicResource({
   // A media item must not silently fall into a semantically incompatible leaf
   // (for example, a video recording inside a "books" folder) merely because
   // its parent path contains the correct subject/teacher names.
-  let matchedNode = resolvedFolderId ? tree.byId.get(Number(resolvedFolderId)) : null;
+  let matchedNode = resolvedFolderId
+    ? tree.nodes.find((node) => Number(node.id) === Number(resolvedFolderId)) || tree.byId.get(Number(resolvedFolderId))
+    : null;
   const leafName = String(matchedNode?.chain?.[matchedNode.chain.length - 1]?.name || matchedNode?.name || '');
   const leafType = String(matchedNode?.nodeType || '').toLowerCase();
   const normalizedLeaf = normalizeAcademicToken(leafName);
@@ -1214,28 +1218,6 @@ export async function classifyAcademicResource({
   const matchedHasPresenter = matchedChain.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'slides', 'transcripts', 'links', 'general'].includes(String(node.nodeType || '').toLowerCase()));
   const completeAcademicPath = matchedHasSubject && matchedHasTeachingMode && matchedHasPresenter && matchedHasResourceCategory;
-  if (descriptor.originalFilename?.includes('Lecture') || descriptor.originalFilename?.includes('lecture')) {
-    console.log('[CM_ROUTE_DEBUG]', JSON.stringify({
-      file: descriptor.originalFilename,
-      resolvedFolderId,
-      resolvedConfidence,
-      byIdType: tree.byId?.constructor?.name,
-      byIdHas: tree.byId?.has?.(Number(resolvedFolderId)),
-      byIdSize: tree.byId?.size,
-      nodeIds: tree.nodes?.slice(0, 20).map((node) => node.id),
-      matchedPath: matchedNode?.fullPath || null,
-      chain: matchedChain.map((node) => [node.name, node.nodeType]),
-      metadata: {
-        subject: mergedFacets.subject,
-        teachingMode: mergedFacets.teachingMode,
-        instructorName: mergedFacets.instructorName,
-        contentProviderName: mergedFacets.contentProviderName,
-        section: mergedFacets.section,
-        sectionNodeType: mergedFacets.sectionNodeType,
-      },
-      completeAcademicPath,
-    }));
-  }
 
   if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD && completeAcademicPath) {
     return {
@@ -1257,7 +1239,9 @@ export async function classifyAcademicResource({
     (aiResult?.closestParentId && tree.byId.has(Number(aiResult.closestParentId))
       ? Number(aiResult.closestParentId)
       : detMatch.closestParentId) || 0;
-  const parentNode = closestParentId ? tree.byId.get(closestParentId) : null;
+  const parentNode = closestParentId
+    ? tree.nodes.find((node) => Number(node.id) === Number(closestParentId)) || tree.byId.get(closestParentId)
+    : null;
   const parentSubjectNode = parentNode?.chain?.find((node) => String(node.nodeType || '').toLowerCase() === 'subject') || null;
   const parentHasSubject = Boolean(parentSubjectNode);
   if (!mergedFacets.subject && parentSubjectNode?.name) mergedFacets.subject = parentSubjectNode.name;
