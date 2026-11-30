@@ -1560,15 +1560,17 @@ export async function executeOwnerApprovalDecision(
     const modes = await all(db, 'SELECT id, node_type FROM folders WHERE parent_id = ? AND node_type IN (?, ?)', [Number(subject[0]), 'theory', 'practical']).catch(() => []);
     if (terms.length < 2 || !modes.some((row) => row[1] === 'theory') || !modes.some((row) => row[1] === 'practical')) return false;
 
-    const allPresentersExist = presenters.every((presenter) =>
-      modes.every((mode) =>
-        chain.length > 0 && all(
+    const presenterChecks = await Promise.all(presenters.flatMap((presenter) =>
+      modes.map(async (mode) => {
+        const rows = await all(
           db,
           'SELECT id FROM folders WHERE parent_id = ? AND node_type = ? AND name = ? LIMIT 1',
           [Number(mode[0]), String(presenter[3]), String(presenter[2])],
-        ).then((rows) => rows.length > 0).catch(() => false)
-      )
-    );
+        ).catch(() => []);
+        return rows.length > 0;
+      })
+    ));
+    const allPresentersExist = presenterChecks.length > 0 && presenterChecks.every(Boolean);
     return Boolean(
       allPresentersExist &&
       ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','summaries','mcq','books','slides','transcripts','links','general'].some((type) => types.has(type))
