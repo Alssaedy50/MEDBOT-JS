@@ -489,7 +489,7 @@ async function saveProposalEdit(db, jobId, field, value) {
       segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name: normalized, nodeType: 'doctor' });
     }
   } else if (field === 'presenter') {
-    meta.contentProviderName = cleanValue;
+    meta.contentProviderName = cleanValue.replace(/^مقدم\s*الشروحات\s*[-:：]?\s*/i, '').trim();
     const existing = segments.find((segment) => String(segment.nodeType || '').toLowerCase() === 'content_provider');
     const name = `مقدم الشروحات - ${cleanValue}`;
     if (existing) existing.name = name;
@@ -639,6 +639,7 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
       subject: 'أرسل اسم المادة الصحيح (مثال: Anatomy).',
       instructor: 'أرسل اسم الدكتور فقط (مثال: عارف عبد المغني). سيُحفظ بالصيغة الموحدة: د. عارف عبد المغني.',
       presenter: 'أرسل اسم مقدم الشروحات أو مصدر المحتوى (مثال: اللجنة العلمية دفعة 15). سيُنشأ له مجلد مستقل عن دكتور المادة.',
+      block: 'أرسل اسم البلوك، أو اكتب «بدون بلوك» إذا كانت المادة طولية وتتبع الترم مباشرة.',
       section: 'أرسل اسم القسم المطلوب (مثال: فيديوهات أو محاضرات أو ملخصات).',
       title: 'أرسل عنوان الملف الصحيح.',
     };
