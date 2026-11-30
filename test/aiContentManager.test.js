@@ -189,11 +189,15 @@ test('1. Strict Academic Structure Permissions: blocks AI and non-owners at the 
       { name: 'الفصل الأول', nodeType: 'term' },
       { name: 'بلوك القلب والأوعية الدموية (CVS)', nodeType: 'block' },
       { name: 'علم الأمراض (Pathology)', nodeType: 'subject' },
+      { name: 'النظري', nodeType: 'theory' },
+      { name: 'د. محمود الصالحي', nodeType: 'doctor' },
       { name: 'محاضرات', nodeType: 'document' },
     ],
   });
   assert.ok(created.leafFolderId > 0);
-  assert.equal(created.createdFolders.length, 5);
+  assert.equal(created.createdFolders.length, 9, 'A subject provisions theory/practical branches and the teacher folder under both branches');
+  const teachingBranches = await all(db, 'SELECT name, node_type FROM folders WHERE parent_id = (SELECT id FROM folders WHERE node_type = ? LIMIT 1) ORDER BY name', ['subject']);
+  assert.deepEqual(teachingBranches.map((row) => row[1]).sort(), ['practical', 'theory']);
 });
 
 test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering & Compact Hidden-Detail Archive Sync', async () => {
