@@ -245,9 +245,11 @@ test('1. Strict Academic Structure Permissions: blocks AI and non-owners at the 
     ],
   });
   assert.ok(created.leafFolderId > 0);
-  assert.equal(created.createdFolders.length, 9, 'A subject provisions theory/practical branches and the teacher folder under both branches');
+  assert.equal(created.createdFolders.length, 10, 'A study level provisions both terms, and a subject provisions both teaching branches and teacher folders');
   const teachingBranches = await all(db, 'SELECT name, node_type FROM folders WHERE parent_id = (SELECT id FROM folders WHERE node_type = ? LIMIT 1) ORDER BY name', ['subject']);
   assert.deepEqual(teachingBranches.map((row) => row[1]).sort(), ['practical', 'theory']);
+  const academicTerms = await all(db, 'SELECT name, node_type FROM folders WHERE parent_id = (SELECT id FROM folders WHERE node_type = ? LIMIT 1) ORDER BY name', ['year']);
+  assert.deepEqual(academicTerms.map((row) => row[0]).sort(), ['الفصل الأول', 'الفصل الثاني']);
 });
 
 test('2. Bilingual AI Classification, Auto-Insertion, Batch Sequential Ordering & Compact Hidden-Detail Archive Sync', async () => {
