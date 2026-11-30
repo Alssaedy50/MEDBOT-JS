@@ -419,10 +419,11 @@ async function saveProposalEdit(db, jobId, field, value) {
   const detectedType = String(row[2] || 'doc');
   const meta = (() => { try { return JSON.parse(row[3] || '{}'); } catch { return {}; } })();
   const proposalId = Number(row[4] || 0);
-  const parentId = Number(row[5] || 0);
+  let parentId = Number(row[5] || 0);
   let segments = parseProposalSegments(row[6]);
   const cleanValue = String(value || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   if (!cleanValue) return { ok: false, message: 'الاسم فارغ. أرسل اسماً صحيحاً.' };
+  if (['level', 'term', 'block', 'subject'].includes(field)) parentId = 0;
 
   if (field === 'level') {
     const normalizedLevel = canonicalAcademicFacet(cleanValue, 'levels').name;
@@ -434,7 +435,9 @@ async function saveProposalEdit(db, jobId, field, value) {
       : normalizedLevel === cleanValue && /(?:^|\\s)(?:6|sixth|six)(?:$|\\s)/i.test(cleanValue) ? 'السنة السادسة'
       : normalizedLevel;
   } else if (field === 'block') {
-    meta.block = canonicalAcademicFacet(cleanValue, 'blocks').name;
+    meta.block = /^(?:بدون\s*بلوك|لا\s*يوجد|مادة\s*طولية|none|no\s*block)$/i.test(cleanValue)
+      ? null
+      : canonicalAcademicFacet(cleanValue, 'blocks').name;
   } else if (field === 'term') {
     const normalizedTerm = /(?:الثاني|second|2)/i.test(cleanValue) ? 'الفصل الثاني' : /(?:الأول|اول|first|1)/i.test(cleanValue) ? 'الفصل الأول' : cleanValue;
     meta.term = canonicalAcademicFacet(normalizedTerm, 'terms').name;
@@ -542,8 +545,8 @@ async function saveProposalEdit(db, jobId, field, value) {
   if (proposalId) {
     await run(
       db,
-      'UPDATE structure_proposals SET proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ? WHERE id = ?',
-      [JSON.stringify(segments), pathDisplay, JSON.stringify(meta), proposalId],
+      'UPDATE structure_proposals SET closest_parent_id = ?, proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ? WHERE id = ?',
+      [parentId, JSON.stringify(segments), pathDisplay, JSON.stringify(meta), proposalId],
     );
   }
   return { ok: true, pathDisplay };
