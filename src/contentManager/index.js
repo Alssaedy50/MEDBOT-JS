@@ -276,6 +276,8 @@ async function buildProposalEditMenu(db, jobId) {
     `🗂 النوع: <code>${escapeContentManagerHtml(row[2] || 'غير محدد')}</code>`,
     `📚 المادة: <b>${escapeContentManagerHtml(meta.subject || 'غير محددة')}</b>`,
     `👨‍🏫 الدكتور: <b>${escapeContentManagerHtml(meta.instructorName || 'غير محدد')}</b>`,
+    `🧑‍🏫 مقدم الشروحات/المصدر: <b>${escapeContentManagerHtml(meta.contentProviderName || 'غير محدد')}</b>`,
+    `📖 المسار: <b>${meta.teachingMode === 'practical' ? 'العملي' : meta.teachingMode === 'theory' ? 'النظري' : 'غير محدد'}</b>`,
     `📂 القسم: <b>${escapeContentManagerHtml(meta.section || 'غير محدد')}</b>`,
     `🧱 المسار المقترح: <code>${escapeContentManagerHtml(row[7] || 'بحاجة إلى استكمال')}</code>`,
     '',
@@ -284,6 +286,8 @@ async function buildProposalEditMenu(db, jobId) {
   const keyboard = [
     [{ text: '✏️ اسم المادة', callback_data: `cm_app_edit_field:${jobId}:subject` }],
     [{ text: '✏️ اسم الدكتور', callback_data: `cm_app_edit_field:${jobId}:instructor` }],
+    [{ text: '✏️ مقدم الشروحات/المصدر', callback_data: `cm_app_edit_field:${jobId}:presenter` }],
+    [{ text: '📖 تحديد نظري/عملي', callback_data: `cm_app_mode_menu:${jobId}` }],
     [{ text: '✏️ اسم القسم', callback_data: `cm_app_edit_field:${jobId}:section` }],
     [{ text: '✏️ عنوان الملف', callback_data: `cm_app_edit_field:${jobId}:title` }],
     [{ text: '🎞 تغيير نوع المحتوى', callback_data: `cm_app_type_menu:${jobId}` }],
@@ -296,7 +300,7 @@ async function buildProposalEditMenu(db, jobId) {
     }]);
   }
   keyboard.push([{ text: '📂 اختيار وجهة موجودة', callback_data: `cm_app_pick:${jobId}:0` }]);
-  if (segments.length && meta.subject) {
+  if (segments.length && meta.subject && meta.teachingMode && (meta.instructorName || meta.contentProviderName)) {
     keyboard.push([{ text: '✅ اعتماد إنشاء المسار وإدراج الملف', callback_data: `cm_app_create:${jobId}` }]);
   }
   keyboard.push([{ text: '⬅️ تفاصيل الطلب', callback_data: `cm_app_view:${jobId}` }]);
@@ -374,6 +378,10 @@ async function saveProposalEdit(db, jobId, field, value) {
       const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
       segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name: normalizeInstructorName(meta.instructorName) || meta.instructorName, nodeType: 'doctor' });
     }
+    if (meta.contentProviderName && !segments.some((segment) => String(segment.nodeType || '').toLowerCase() === 'content_provider')) {
+      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
+      segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name: `مقدم الشروحات - ${meta.contentProviderName}`, nodeType: 'content_provider' });
+    }
     if (meta.section && !segments.some((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()))) {
       segments.push({ name: meta.section, nodeType: String(meta.sectionNodeType || detectedType || 'document') });
     }
@@ -388,6 +396,15 @@ async function saveProposalEdit(db, jobId, field, value) {
     } else {
       const resourceIndex = segments.findIndex((segment) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'general'].includes(String(segment.nodeType || '').toLowerCase()));
       segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name: normalized, nodeType: 'doctor' });
+    }
+  } else if (field === 'presenter') {
+    meta.contentProviderName = cleanValue;
+    const existing = segments.find((segment) => String(segment.nodeType || '').toLowerCase() === 'content_provider');
+    const name = `مقدم الشروحات - ${cleanValue}`;
+    if (existing) existing.name = name;
+    else {
+      const resourceIndex = segments.findIndex((segment) => ['video','audio','photo','pdf','word','powerpoint','spreadsheet','document','general'].includes(String(segment.nodeType || '').toLowerCase()));
+      segments.splice(resourceIndex < 0 ? segments.length : resourceIndex, 0, { name, nodeType: 'content_provider' });
     }
   } else if (field === 'section') {
     meta.section = cleanValue;
@@ -487,6 +504,7 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
     const prompts = {
       subject: 'أرسل اسم المادة الصحيح (مثال: Anatomy).',
       instructor: 'أرسل اسم الدكتور فقط (مثال: عارف عبد المغني). سيُحفظ بالصيغة الموحدة: د. عارف عبد المغني.',
+      presenter: 'أرسل اسم مقدم الشروحات أو مصدر المحتوى (مثال: اللجنة العلمية دفعة 15). سيُنشأ له مجلد مستقل عن دكتور المادة.',
       section: 'أرسل اسم القسم المطلوب (مثال: فيديوهات أو محاضرات أو ملخصات).',
       title: 'أرسل عنوان الملف الصحيح.',
     };
@@ -496,6 +514,49 @@ export async function handleContentManagerCallback(ctx, bot, env = {}) {
       `✏️ <b>تعديل بيانات الطلب #${jobId}</b>\n${prompts[field] || 'أرسل الاسم الجديد لهذا القسم.'}\n\nأرسل رسالة نصية واحدة. بعد حفظها ستعود إلى قائمة التعديلات لتكمل بالتسلسل. اكتب /cancel للإلغاء.`,
       { reply_markup: { inline_keyboard: [[{ text: '↩️ رجوع', callback_data: `cm_app_edit:${jobId}` }]] }, parse_mode: 'HTML' },
     );
+  }
+
+  if (data.startsWith('cm_app_mode_menu:')) {
+    const jobId = Number(data.split(':')[1]);
+    await ctx.answer();
+    return ctx.editMessageText('📖 <b>حدد القسم الذي يتبعه المحتوى:</b>', {
+      reply_markup: { inline_keyboard: [
+        [{ text: '📘 النظري', callback_data: `cm_app_set_mode:${jobId}:theory` }],
+        [{ text: '🧪 العملي', callback_data: `cm_app_set_mode:${jobId}:practical` }],
+        [{ text: '⬅️ رجوع', callback_data: `cm_app_edit:${jobId}` }],
+      ] },
+      parse_mode: 'HTML',
+    });
+  }
+
+  if (data.startsWith('cm_app_set_mode:')) {
+    const [, jobIdRaw, mode] = data.split(':');
+    const jobId = Number(jobIdRaw);
+    if (!['theory', 'practical'].includes(mode)) {
+      await ctx.answer();
+      return ctx.editMessageText('⚠️ اختيار غير صالح.');
+    }
+    const row = await loadProposalEditDraft(db, jobId);
+    if (!row) {
+      await ctx.answer();
+      return ctx.editMessageText('⚠️ الطلب غير موجود.');
+    }
+    const meta = (() => { try { return JSON.parse(row[3] || '{}'); } catch { return {}; } })();
+    meta.teachingMode = mode;
+    const segments = parseProposalSegments(row[6]);
+    const modeIndex = segments.findIndex((segment) => ['theory', 'practical'].includes(String(segment.nodeType || '').toLowerCase()));
+    const modeSegment = { name: mode === 'practical' ? 'العملي' : 'النظري', nodeType: mode };
+    if (modeIndex >= 0) segments[modeIndex] = modeSegment;
+    else {
+      const subjectIndex = segments.findIndex((segment) => String(segment.nodeType || '').toLowerCase() === 'subject');
+      segments.splice(subjectIndex >= 0 ? subjectIndex + 1 : 0, 0, modeSegment);
+    }
+    const pathDisplay = await buildProposalPathDisplay(db, Number(row[5] || 0), segments);
+    await run(db, 'UPDATE ingestion_jobs SET extracted_metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [JSON.stringify(meta), jobId]);
+    if (Number(row[4] || 0)) await run(db, 'UPDATE structure_proposals SET proposed_path_json = ?, proposed_path_display = ?, extracted_info_json = ? WHERE id = ?', [JSON.stringify(segments), pathDisplay, JSON.stringify(meta), Number(row[4])]);
+    const screen = await buildProposalEditMenu(db, jobId);
+    await ctx.answer();
+    return ctx.editMessageText(screen.text, { reply_markup: screen.reply_markup, parse_mode: 'HTML' });
   }
 
   if (data.startsWith('cm_app_type_menu:')) {
