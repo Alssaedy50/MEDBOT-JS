@@ -265,11 +265,12 @@ export async function ownerCreateAcademicHierarchyChain(
   let currentYearId = null;
   let currentSubjectId = null;
   let currentTeachingModeId = null;
+  let ancestorNodes = [];
   const createdFolders = [];
 
   // Recover subject/mode context when the proposal starts below an existing subject.
   if (currentParentId > 0) {
-    const ancestors = await all(
+    ancestorNodes = await all(
       db,
       `WITH RECURSIVE folder_chain(id, parent_id, name, node_type, depth) AS (
          SELECT id, parent_id, name, node_type, 0 FROM folders WHERE id = ?
@@ -280,9 +281,9 @@ export async function ownerCreateAcademicHierarchyChain(
        SELECT id, node_type FROM folder_chain ORDER BY depth ASC`,
       [currentParentId],
     ).catch(() => []);
-    currentYearId = Number(ancestors.find((row) => String(row?.[1] || '').toLowerCase() === 'year')?.[0] || 0) || null;
-    currentSubjectId = Number(ancestors.find((row) => String(row?.[1] || '').toLowerCase() === 'subject')?.[0] || 0) || null;
-    currentTeachingModeId = Number(ancestors.find((row) => ['theory', 'practical'].includes(String(row?.[1] || '').toLowerCase()))?.[0] || 0) || null;
+    currentYearId = Number(ancestorNodes.find((row) => String(row?.[1] || '').toLowerCase() === 'year')?.[0] || 0) || null;
+    currentSubjectId = Number(ancestorNodes.find((row) => String(row?.[1] || '').toLowerCase() === 'subject')?.[0] || 0) || null;
+    currentTeachingModeId = Number(ancestorNodes.find((row) => ['theory', 'practical'].includes(String(row?.[1] || '').toLowerCase()))?.[0] || 0) || null;
   }
 
   const ensureChild = async (parentId, name, nodeType) => {
@@ -301,6 +302,21 @@ export async function ownerCreateAcademicHierarchyChain(
   if (currentYearId) {
     await ensureChild(currentYearId, 'الفصل الأول', 'term');
     await ensureChild(currentYearId, 'الفصل الثاني', 'term');
+  }
+
+  if (currentSubjectId) {
+    const theoryId = await ensureChild(currentSubjectId, 'النظري', 'theory');
+    const practicalId = await ensureChild(currentSubjectId, 'العملي', 'practical');
+    const presenterAncestors = ancestorNodes
+      .filter((row) => ['doctor', 'content_provider'].includes(String(row?.[1] || '').toLowerCase()))
+      .reverse();
+    for (const presenter of presenterAncestors) {
+      const presenterName = String(presenter?.[2] || '').trim();
+      const presenterType = String(presenter?.[1] || '').toLowerCase();
+      if (!presenterName) continue;
+      await ensureChild(theoryId, presenterName, presenterType);
+      await ensureChild(practicalId, presenterName, presenterType);
+    }
   }
 
   for (const seg of segments) {
