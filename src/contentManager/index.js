@@ -427,12 +427,12 @@ async function saveProposalEdit(db, jobId, field, value) {
 
   if (field === 'level') {
     const normalizedLevel = canonicalAcademicFacet(cleanValue, 'levels').name;
-    meta.level = normalizedLevel === cleanValue && /(?:^|\\s)(?:1|first|one)(?:$|\\s)/i.test(cleanValue) ? 'السنة الأولى'
-      : normalizedLevel === cleanValue && /(?:^|\\s)(?:2|second|two)(?:$|\\s)/i.test(cleanValue) ? 'السنة الثانية'
-      : normalizedLevel === cleanValue && /(?:^|\\s)(?:3|third|three)(?:$|\\s)/i.test(cleanValue) ? 'السنة الثالثة'
-      : normalizedLevel === cleanValue && /(?:^|\\s)(?:4|fourth|four)(?:$|\\s)/i.test(cleanValue) ? 'السنة الرابعة'
-      : normalizedLevel === cleanValue && /(?:^|\\s)(?:5|fifth|five)(?:$|\\s)/i.test(cleanValue) ? 'السنة الخامسة'
-      : normalizedLevel === cleanValue && /(?:^|\\s)(?:6|sixth|six)(?:$|\\s)/i.test(cleanValue) ? 'السنة السادسة'
+    meta.level = normalizedLevel === cleanValue && /(?:^|\s)(?:1|first|one)(?:$|\s)/i.test(cleanValue) ? 'السنة الأولى'
+      : normalizedLevel === cleanValue && /(?:^|\s)(?:2|second|two)(?:$|\s)/i.test(cleanValue) ? 'السنة الثانية'
+      : normalizedLevel === cleanValue && /(?:^|\s)(?:3|third|three)(?:$|\s)/i.test(cleanValue) ? 'السنة الثالثة'
+      : normalizedLevel === cleanValue && /(?:^|\s)(?:4|fourth|four)(?:$|\s)/i.test(cleanValue) ? 'السنة الرابعة'
+      : normalizedLevel === cleanValue && /(?:^|\s)(?:5|fifth|five)(?:$|\s)/i.test(cleanValue) ? 'السنة الخامسة'
+      : normalizedLevel === cleanValue && /(?:^|\s)(?:6|sixth|six)(?:$|\s)/i.test(cleanValue) ? 'السنة السادسة'
       : normalizedLevel;
   } else if (field === 'block') {
     meta.block = /^(?:بدون\s*بلوك|لا\s*يوجد|مادة\s*طولية|none|no\s*block)$/i.test(cleanValue)
