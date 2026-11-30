@@ -423,6 +423,9 @@ export async function sendOwnerApprovalNotification(db, bot, env, { job, proposa
     meta.block ? `🧩 البلوك: <b>${esc(meta.block)}</b>` : '',
     meta.subject ? `📚 المادة: <b>${esc(meta.subject)}</b>` : '',
     meta.section ? `📂 القسم: <b>${esc(meta.section)}</b>` : '',
+    meta.teachingMode ? `📖 نوع القسم: <b>${meta.teachingMode === 'practical' ? 'العملي' : 'النظري'}</b>` : '',
+    meta.instructorName ? `👨‍🏫 الدكتور: <b>${esc(meta.instructorName)}</b>` : '',
+    meta.contentProviderName ? `🧑‍🏫 مقدم الشروحات/المصدر: <b>${esc(meta.contentProviderName)}</b>` : '',
     meta.subjectConflict ? `⚠️ <b>تعارض المادة:</b> <b>${esc(meta.subjectConflict.explicitSubject)}</b> مقابل <b>${esc(meta.subjectConflict.pathSubject)}</b>` : '',
   ].filter(Boolean);
 
