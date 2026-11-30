@@ -317,6 +317,10 @@ export async function ownerCreateAcademicHierarchyChain(
     if (nodeType === 'subject') {
       currentSubjectId = childId;
       currentTeachingModeId = null;
+      // Create both required teaching branches whenever a new/existing subject
+      // enters an owner-approved hierarchy, even before its first resource is filed.
+      await ensureChild(currentSubjectId, 'النظري', 'theory');
+      await ensureChild(currentSubjectId, 'العملي', 'practical');
     }
 
     // Keep the teacher/provider identity available under both theory and
