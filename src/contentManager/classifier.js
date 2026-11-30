@@ -1214,6 +1214,24 @@ export async function classifyAcademicResource({
   const matchedHasPresenter = matchedChain.some((node) => ['doctor', 'instructor', 'teacher', 'content_provider'].includes(String(node.nodeType || '').toLowerCase()));
   const matchedHasResourceCategory = matchedChain.some((node) => ['video', 'audio', 'photo', 'pdf', 'word', 'powerpoint', 'spreadsheet', 'document', 'summaries', 'mcq', 'books', 'slides', 'transcripts', 'links', 'general'].includes(String(node.nodeType || '').toLowerCase()));
   const completeAcademicPath = matchedHasSubject && matchedHasTeachingMode && matchedHasPresenter && matchedHasResourceCategory;
+  if (descriptor.originalFilename?.includes('Lecture') || descriptor.originalFilename?.includes('lecture')) {
+    console.log('[CM_ROUTE_DEBUG]', JSON.stringify({
+      file: descriptor.originalFilename,
+      resolvedFolderId,
+      resolvedConfidence,
+      matchedPath: matchedNode?.fullPath || null,
+      chain: matchedChain.map((node) => [node.name, node.nodeType]),
+      metadata: {
+        subject: mergedFacets.subject,
+        teachingMode: mergedFacets.teachingMode,
+        instructorName: mergedFacets.instructorName,
+        contentProviderName: mergedFacets.contentProviderName,
+        section: mergedFacets.section,
+        sectionNodeType: mergedFacets.sectionNodeType,
+      },
+      completeAcademicPath,
+    }));
+  }
 
   if (matchedNode && resolvedConfidence >= AUTO_INSERT_CONFIDENCE_THRESHOLD && completeAcademicPath) {
     return {
