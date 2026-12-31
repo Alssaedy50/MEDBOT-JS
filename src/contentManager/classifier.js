@@ -53,7 +53,7 @@ export {
   normalizeInstructorName,
 };
 
-export const AUTO_INSERT_CONFIDENCE_THRESHOLD = 0.75;
+export const AUTO_INSERT_CONFIDENCE_THRESHOLD = 0.9;
 
 /**
  * Extract normalized file details from a Telegram message or channel_post.
